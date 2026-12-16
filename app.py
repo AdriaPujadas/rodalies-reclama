@@ -6,7 +6,9 @@ import zipfile
 import json
 import time
 import hashlib
+import re
 from datetime import date, datetime, timezone
+from zoneinfo import ZoneInfo
 from flask import Flask, jsonify, request
 
 app = Flask(__name__)
@@ -82,6 +84,174 @@ def get_gtfs():
     return zipfile.ZipFile(io.BytesIO(response.content))
 
 
+
+def parse_rt_service_date(trip):
+    """Return (ISO date, source) only when the feed explicitly identifies it."""
+    raw = str(trip.get("startDate", "") or "").strip()
+    if raw:
+        for fmt in ("%Y%m%d", "%Y-%m-%d"):
+            try:
+                return datetime.strptime(raw, fmt).date().isoformat(), "trip.startDate"
+            except ValueError:
+                continue
+
+    trip_id = str(trip.get("tripId", "") or "").strip()
+    match = re.search(r"(\d{4}-\d{2}-\d{2}|\d{8})$", trip_id)
+    if match:
+        raw = match.group(1)
+        for fmt in ("%Y-%m-%d", "%Y%m%d"):
+            try:
+                return datetime.strptime(raw, fmt).date().isoformat(), "tripId_suffix"
+            except ValueError:
+                continue
+
+    return None, None
+
+
+def get_gtfs_route_schedules(origin, destination, travel_date):
+    """Read official static GTFS and return only scheduled trips for a route/date."""
+    with get_gtfs() as zf:
+        stops = read_csv(zf, "stops.txt")
+        origin_ids = {
+            str(s.get("stop_id", "")) for s in stops
+            if origin.casefold() in s.get("stop_name", "").casefold()
+        }
+        destination_ids = {
+            str(s.get("stop_id", "")) for s in stops
+            if destination.casefold() in s.get("stop_name", "").casefold()
+        }
+        if not origin_ids or not destination_ids:
+            raise ValueError("No se encontraron las estaciones indicadas en GTFS.")
+
+        stop_names = {str(s.get("stop_id", "")): s.get("stop_name", "") for s in stops}
+        relevant_ids = origin_ids | destination_ids
+        origin_by_trip = {}
+        destination_by_trip = {}
+
+        for row in iter_csv(zf, "stop_times.txt"):
+            stop_id = str(row.get("stop_id", ""))
+            if stop_id not in relevant_ids:
+                continue
+            trip_id = row.get("trip_id", "")
+            try:
+                sequence = int(row.get("stop_sequence", ""))
+            except (TypeError, ValueError):
+                continue
+            item = {
+                "sequence": sequence,
+                "arrival": row.get("arrival_time", ""),
+                "departure": row.get("departure_time", ""),
+                "stop_id": stop_id
+            }
+            if stop_id in origin_ids:
+                origin_by_trip.setdefault(trip_id, []).append(item)
+            if stop_id in destination_ids:
+                destination_by_trip.setdefault(trip_id, []).append(item)
+
+        candidate_ids = set(origin_by_trip) & set(destination_by_trip)
+        if not candidate_ids:
+            return []
+
+        trips_data = {
+            row.get("trip_id", ""): row
+            for row in iter_csv(zf, "trips.txt")
+            if row.get("trip_id") in candidate_ids
+        }
+        calendars = read_csv(zf, "calendar.txt")
+        exceptions = read_csv(zf, "calendar_dates.txt")
+        routes = {r.get("route_id", ""): r for r in read_csv(zf, "routes.txt")}
+
+        results = []
+        for trip_id in candidate_ids:
+            trip = trips_data.get(trip_id)
+            if not trip:
+                continue
+            service_id = trip.get("service_id", "")
+            if (calendars or exceptions) and not active_service(
+                service_id, travel_date, calendars, exceptions
+            ):
+                continue
+
+            valid_pairs = []
+            for start in origin_by_trip[trip_id]:
+                for end in destination_by_trip[trip_id]:
+                    if start["sequence"] < end["sequence"]:
+                        valid_pairs.append((start, end))
+            if not valid_pairs:
+                continue
+            start, end = min(valid_pairs, key=lambda pair: pair[0]["sequence"])
+            route = routes.get(trip.get("route_id", ""), {})
+            results.append({
+                "trip_id": trip_id,
+                "route_id": trip.get("route_id", ""),
+                "linea": route.get("route_short_name") or route.get("route_long_name", ""),
+                "salida_teorica": start["departure"] or start["arrival"],
+                "llegada_teorica": end["arrival"] or end["departure"],
+                "origen": stop_names.get(start["stop_id"], origin),
+                "destino": stop_names.get(end["stop_id"], destination),
+                "origen_stop_id": start["stop_id"],
+                "destino_stop_id": end["stop_id"]
+            })
+
+        results.sort(key=lambda item: item["salida_teorica"])
+        return results
+
+
+def match_rt_update_to_schedule(schedule, feeds, requested_date):
+    """Match only exact GTFS trip_id values; never infer identity from a suffix."""
+    for feed_name, feed in feeds.items():
+        for entity in feed.get("entity", []):
+            update = entity.get("tripUpdate") or {}
+            trip = update.get("trip") or {}
+            rt_trip_id = str(trip.get("tripId", "") or "")
+            service_date, date_source = parse_rt_service_date(trip)
+            if rt_trip_id != str(schedule.get("trip_id", "")):
+                continue
+            if service_date != requested_date.isoformat():
+                continue
+
+            stop_updates = update.get("stopTimeUpdate", []) or []
+            origin_id = str(schedule.get("origen_stop_id", ""))
+            destination_id = str(schedule.get("destino_stop_id", ""))
+            origin_positions = [i for i, stop in enumerate(stop_updates)
+                                if str(stop.get("stopId", "")) == origin_id]
+            destination_positions = [i for i, stop in enumerate(stop_updates)
+                                     if str(stop.get("stopId", "")) == destination_id]
+            segment_visible = bool(
+                origin_positions and destination_positions
+                and min(origin_positions) < min(destination_positions)
+            )
+
+            destination_delay = None
+            if destination_positions:
+                destination_stop = stop_updates[min(destination_positions)]
+                arrival = destination_stop.get("arrival", {}) or {}
+                departure = destination_stop.get("departure", {}) or {}
+                destination_delay = arrival.get("delay")
+                if destination_delay is None:
+                    destination_delay = departure.get("delay")
+
+            skipped = [
+                str(stop.get("stopId", ""))
+                for stop in stop_updates
+                if stop.get("scheduleRelationship") == "SKIPPED"
+            ]
+            relation = trip.get("scheduleRelationship", "SCHEDULED")
+            return {
+                "fuente": feed_name,
+                "trip_id_tiempo_real": rt_trip_id,
+                "fecha_servicio": service_date,
+                "origen_y_destino_presentes_en_feed": segment_visible,
+                "retraso_llegada_destino_segundos": destination_delay,
+                "retraso_general_tren_segundos": update.get("delay"),
+                "estado_viaje": relation,
+                "paradas_suprimidas": skipped,
+                "fecha_identificada_por": date_source,
+                "coincidencia": "trip_id_exacto"
+            }
+    return None
+
+
 def active_service(service_id, travel_date, calendars, exceptions):
     day = travel_date.strftime("%A").lower()
     weekday_map = {
@@ -131,11 +301,12 @@ def test():
 def version():
     return jsonify({
         "app": "Rodalies Reclama",
-        "version": "0.2.0",
-        "estado": "backend_reparado",
+        "version": "0.3.0",
+        "estado": "detector_fecha_y_cruce_gtfs",
         "funciones": {
             "horario_teorico_gtfs": True,
             "captura_gtfs_rt": True,
+            "cruce_gtfs_rt_por_trip_id_exacto": True,
             "avisos_oficiales": True,
             "cuentas_privadas": False,
             "comunidad_y_chat": False
@@ -1221,6 +1392,16 @@ def detector():
     if not supabase_url or not supabase_key:
         return jsonify({"error": "Falta configurar Supabase"}), 500
 
+    requested_date_text = request.args.get("date", "").strip()
+    origin = request.args.get("origin", "Tarragona").strip()
+    destination = request.args.get("destination", "Barcelona-Sants").strip()
+    requested_date = None
+    if requested_date_text:
+        try:
+            requested_date = date.fromisoformat(requested_date_text)
+        except ValueError:
+            return jsonify({"error": "La fecha debe tener formato AAAA-MM-DD."}), 400
+
     try:
         respuesta = requests.get(
             f"{supabase_url}/rest/v1/renfe_capturas",
@@ -1235,24 +1416,17 @@ def detector():
             },
             timeout=30
         )
-
         respuesta.raise_for_status()
         filas = respuesta.json()
-
         if not filas:
             return jsonify({"error": "No hay capturas guardadas"}), 404
 
         fila_elegida = None
         feeds = {}
-
         for fila in filas:
             cercanias = fila.get("trip_updates") or {}
             larga_distancia = fila.get("trip_updates_ld") or {}
-
-            entidades_cercanias = cercanias.get("entity", [])
-            entidades_ld = larga_distancia.get("entity", [])
-
-            if entidades_cercanias or entidades_ld:
+            if cercanias.get("entity") or larga_distancia.get("entity"):
                 fila_elegida = fila
                 feeds = {
                     "Cercanias": cercanias,
@@ -1270,6 +1444,9 @@ def detector():
         captura_dt = datetime.fromisoformat(
             fila_elegida["captured_at"].replace("Z", "+00:00")
         )
+        captura_local_date = captura_dt.astimezone(
+            ZoneInfo("Europe/Madrid")
+        ).date()
 
         calidad_feeds = {}
         retrasos = []
@@ -1277,33 +1454,25 @@ def detector():
         adelantos = []
         anomalias = []
         paradas_suprimidas = []
-
         total_actualizaciones = 0
 
         for nombre_feed, datos_feed in feeds.items():
             entidades = datos_feed.get("entity", [])
             timestamp = datos_feed.get("header", {}).get("timestamp")
-
             edad_minutos = None
             estado_feed = "sin_timestamp"
 
             if timestamp:
                 try:
-                    fecha_feed = datetime.fromtimestamp(
-                        int(timestamp), tz=timezone.utc
-                    )
-                    edad_minutos = round(
-                        (captura_dt - fecha_feed).total_seconds() / 60, 1
-                    )
-
+                    fecha_feed = datetime.fromtimestamp(int(timestamp), tz=timezone.utc)
+                    edad_minutos = round((captura_dt - fecha_feed).total_seconds() / 60, 1)
                     if edad_minutos < 0:
                         estado_feed = "timestamp_futuro"
                     elif edad_minutos > 30:
                         estado_feed = "antiguo"
                     else:
                         estado_feed = "reciente"
-
-                except (ValueError, TypeError, OverflowError):
+                except (ValueError, TypeError, OverflowError, OSError):
                     estado_feed = "timestamp_invalido"
 
             calidad_feeds[nombre_feed] = {
@@ -1313,72 +1482,64 @@ def detector():
             }
 
             for entidad in entidades:
-                actualizacion = entidad.get("tripUpdate", {})
+                actualizacion = entidad.get("tripUpdate") or {}
                 if not actualizacion:
                     continue
-
                 total_actualizaciones += 1
-
-                viaje = actualizacion.get("trip", {})
+                viaje = actualizacion.get("trip") or {}
                 relacion = viaje.get("scheduleRelationship", "")
-                tren = viaje.get("tripId", entidad.get("id"))
+                tren = viaje.get("tripId") or entidad.get("id")
+                fecha_servicio, fuente_fecha = parse_rt_service_date(viaje)
 
-                fecha_servicio = None
-                estado_fecha = "fecha_no_identificada"
-
-                try:
-                    fecha_servicio = datetime.strptime(
-                        tren[-10:], "%Y-%m-%d"
-                    ).date().isoformat()
-
-                    if fecha_servicio < captura_dt.date().isoformat():
-                        estado_fecha = "servicio_de_fecha_anterior"
-                    elif fecha_servicio > captura_dt.date().isoformat():
-                        estado_fecha = "servicio_de_fecha_futura"
-                    else:
-                        estado_fecha = "fecha_coincidente"
-
-                except (ValueError, TypeError):
-                    pass
+                if fecha_servicio is None:
+                    estado_fecha = "fecha_servicio_no_identificada"
+                elif requested_date and fecha_servicio != requested_date.isoformat():
+                    estado_fecha = "fuera_de_fecha_consultada"
+                elif fecha_servicio < captura_local_date.isoformat():
+                    estado_fecha = "servicio_de_fecha_anterior"
+                elif fecha_servicio > captura_local_date.isoformat():
+                    estado_fecha = "servicio_de_fecha_futura"
+                else:
+                    estado_fecha = "fecha_de_servicio_igual_a_fecha_local_de_captura"
 
                 if estado_feed == "antiguo":
                     validacion = "feed_antiguo"
+                elif estado_feed != "reciente":
+                    validacion = "feed_pendiente_de_validar"
+                elif fecha_servicio is None:
+                    validacion = "fecha_servicio_no_identificada"
+                elif requested_date and fecha_servicio != requested_date.isoformat():
+                    validacion = "fuera_de_fecha_consultada"
                 elif estado_fecha == "servicio_de_fecha_anterior":
                     validacion = "servicio_de_fecha_anterior"
                 elif estado_fecha == "servicio_de_fecha_futura":
                     validacion = "servicio_de_fecha_futura"
-                elif estado_feed != "reciente":
-                    validacion = "feed_pendiente_de_validar"
                 else:
-                    validacion = "fecha_y_feed_coincidentes"
+                    validacion = "fecha_identificada_feed_reciente_sin_cruce_gtfs"
 
                 datos_comunes = {
                     "tren": tren,
                     "fuente": nombre_feed,
                     "fecha_servicio": fecha_servicio,
+                    "fecha_identificada_por": fuente_fecha,
+                    "estado_fecha": estado_fecha,
                     "validacion": validacion
                 }
 
                 if relacion == "CANCELED":
-                    clave = f"{nombre_feed}_{tren}"
-                    cancelaciones[clave] = {
-                        **datos_comunes,
-                        "estado": "Cancelado"
-                    }
+                    clave = f"{nombre_feed}_{tren}_{fecha_servicio or 'sin_fecha'}"
+                    cancelaciones[clave] = {**datos_comunes, "estado": "Cancelado"}
                     continue
 
                 demora = actualizacion.get("delay")
-
-                if demora is not None and demora > 0:
+                if isinstance(demora, (int, float)) and demora > 0:
                     retrasos.append({
                         **datos_comunes,
                         "retraso_segundos": demora,
                         "retraso_minutos": round(demora / 60, 1)
                     })
-
-                elif demora is not None and demora < 0:
+                elif isinstance(demora, (int, float)) and demora < 0:
                     adelanto_minutos = round(abs(demora) / 60, 1)
-
                     if abs(demora) > 7200:
                         anomalias.append({
                             **datos_comunes,
@@ -1386,18 +1547,67 @@ def detector():
                             "motivo": "Adelanto superior a 120 minutos; pendiente de verificar"
                         })
                     else:
-                        adelantos.append({
-                            **datos_comunes,
-                            "adelanto_minutos": adelanto_minutos
-                        })
+                        adelantos.append({**datos_comunes, "adelanto_minutos": adelanto_minutos})
 
-                for parada in actualizacion.get("stopTimeUpdate", []):
+                for parada in actualizacion.get("stopTimeUpdate", []) or []:
                     if parada.get("scheduleRelationship") == "SKIPPED":
                         paradas_suprimidas.append({
                             **datos_comunes,
                             "parada": parada.get("stopId", "No indicada"),
                             "estado": "Parada suprimida"
                         })
+
+        cruce_gtfs = {
+            "estado": "no_solicitado",
+            "nota": "Añade ?date=AAAA-MM-DD para contrastar con el horario teórico oficial."
+        }
+        if requested_date:
+            try:
+                horarios = get_gtfs_route_schedules(origin, destination, requested_date)
+                cruces = []
+                for horario in horarios:
+                    coincidencia = match_rt_update_to_schedule(horario, feeds, requested_date)
+                    if coincidencia:
+                        estado_cruce = (
+                            "coincidencia_de_viaje_y_tramo_visible"
+                            if coincidencia["origen_y_destino_presentes_en_feed"]
+                            else "viaje_identificado_tramo_no_verificable"
+                        )
+                    else:
+                        estado_cruce = "sin_coincidencia_exacta_en_feed"
+                    cruces.append({
+                        **horario,
+                        "estado_cruce": estado_cruce,
+                        "actualizacion_tiempo_real": coincidencia
+                    })
+
+                cruce_gtfs = {
+                    "estado": "completado",
+                    "fecha": requested_date.isoformat(),
+                    "origen": origin,
+                    "destino": destination,
+                    "fuente_horario": "GTFS estático oficial de Renfe",
+                    "fuente_tiempo_real": "GTFS-RT oficial de Renfe, captura histórica en Supabase",
+                    "total_horarios_teoricos": len(horarios),
+                    "total_coincidencias_exactas": sum(
+                        1 for item in cruces if item["actualizacion_tiempo_real"]
+                    ),
+                    "resultados": cruces,
+                    "nota": (
+                        "Solo se considera identidad confirmada cuando coincide el trip_id exacto "
+                        "y la fecha de servicio. Una ausencia de actualización no significa que "
+                        "el tren circulara puntual. El retraso de llegada solo se atribuye al "
+                        "destino si el feed incluye esa parada y su dato de llegada."
+                    )
+                }
+            except (requests.RequestException, ValueError, KeyError, TypeError, zipfile.BadZipFile) as exc:
+                app.logger.exception("No se pudo completar el cruce GTFS")
+                cruce_gtfs = {
+                    "estado": "error",
+                    "fecha": requested_date.isoformat(),
+                    "detalle": str(exc),
+                    "nota": "El detector conserva los resultados GTFS-RT; el cruce estático no se pudo completar."
+                }
 
         return jsonify({
             "estado": "datos_encontrados",
@@ -1414,17 +1624,14 @@ def detector():
             "total_anomalias": len(anomalias),
             "anomalias": anomalias,
             "total_paradas_suprimidas": len(paradas_suprimidas),
-            "paradas_suprimidas": paradas_suprimidas
+            "paradas_suprimidas": paradas_suprimidas,
+            "cruce_gtfs": cruce_gtfs
         })
 
     except requests.RequestException:
         app.logger.exception("Error consultando capturas")
-        return jsonify({
-            "error": "No se pudieron consultar los datos"
-        }), 502
-
-    except (ValueError, TypeError):
+        return jsonify({"error": "No se pudieron consultar los datos"}), 502
+    except (ValueError, TypeError, KeyError):
         app.logger.exception("Error procesando datos del detector")
-        return jsonify({
-            "error": "Los datos recibidos no son válidos"
-        }), 502
+        return jsonify({"error": "Los datos recibidos no son válidos"}), 502
+
