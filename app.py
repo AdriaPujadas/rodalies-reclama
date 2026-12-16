@@ -127,7 +127,25 @@ def test():
     return jsonify({"status": "ok", "mensaje": "La aplicación responde"})
 
 
+@app.get("/api/version")
+def version():
+    return jsonify({
+        "app": "Rodalies Reclama",
+        "version": "0.2.0",
+        "estado": "backend_reparado",
+        "funciones": {
+            "horario_teorico_gtfs": True,
+            "captura_gtfs_rt": True,
+            "avisos_oficiales": True,
+            "cuentas_privadas": False,
+            "comunidad_y_chat": False
+        },
+        "nota": "Las funciones de cuentas, almacenamiento privado y comunidad requieren aplicar la migración SQL y completar la integración de autenticación."
+    })
 
+
+
+@app.get("/api/horario-teorico")
 @app.get("/api/trips")
 def trips():
     origin = request.args.get("origin", "").strip().casefold()
@@ -1194,119 +1212,6 @@ def trayecto_tiempo_real():
     })
 
 
-
-@app.route("/api/detector", methods=["GET"])
-def detector():
-    supabase_url = os.environ.get("SUPABASE_URL", "").rstrip("/")
-    supabase_key = os.environ.get("SUPABASE_KEY", "")
-
-    if not supabase_url or not supabase_key:
-        return jsonify({"error": "Falta configurar Supabase"}), 500
-
-    try:
-        respuesta = requests.get(
-            f"{supabase_url}/rest/v1/renfe_capturas",
-            headers={
-                "apikey": supabase_key,
-                "Authorization": f"Bearer {supabase_key}"
-            },
-            params={
-                "select": "captured_at,trip_updates,trip_updates_ld",
-                "order": "captured_at.desc",
-                "limit": "50"
-            },
-            timeout=30
-        )
-
-        respuesta.raise_for_status()
-        filas = respuesta.json()
-
-        if not filas:
-            return jsonify({
-                "error": "No hay capturas guardadas"
-            }), 404
-
-        fila_elegida = None
-        feeds = {}
-
-        for fila in filas:
-            datos_cercanias = fila.get("trip_updates") or {}
-            datos_ld = fila.get("trip_updates_ld") or {}
-
-            entidades_cercanias = datos_cercanias.get("entity", [])
-            entidades_ld = datos_ld.get("entity", [])
-
-            if entidades_cercanias or entidades_ld:
-                fila_elegida = fila
-                feeds = {
-                    "Cercanias": entidades_cercanias,
-                    "Larga_distancia": entidades_ld
-                }
-                break
-
-        if fila_elegida is None:
-            return jsonify({
-                "estado": "sin_datos",
-                "mensaje": "Las últimas 50 capturas no contienen actualizaciones de trenes",
-                "capturas_consultadas": len(filas)
-            })
-
-        retrasos = []
-        cancelaciones = {}
-        adelantos = []
-        anomalias = []
-        paradas_suprimidas = []
-
-        total_actualizaciones = 0
-
-        for nombre_feed, entidades in feeds.items():
-            for entidad in entidades:
-                actualizacion = entidad.get("tripUpdate", {})
-                if not actualizacion:
-                    continue
-
-                total_actualizaciones += 1
-
-                viaje = actualizacion.get("trip", {})
-                relacion = viaje.get("scheduleRelationship", "")
-                tren = viaje.get("tripId", entidad.get("id"))
-
-                if relacion == "CANCELED":
-                    cancelaciones[f"{nombre_feed}_{tren}"] = {
-                        "tren": tren,
-                        "fuente": nombre_feed,
-                        "estado": "Cancelado"
-                    }
-                    continue
-
-                demora = actualizacion.get("delay")
-
-                if demora is not None and demora > 0:
-                    retrasos.append({
-                        "tren": tren,
-                        "fuente": nombre_feed,
-                        "retraso_segundos": demora,
-                        "retraso_minutos": round(demora / 60, 1)
-                    })
-
-                elif demora is not None and demora < 0:
-                    adelanto_minutos = round(abs(demora) / 60, 1)
-
-                    if abs(demora) > 7200:
-                        anomalias.append({
-                            "tren": tren,
-                            "fuente": nombre_feed,
-                            "valor_minutos": adelanto_minutos,
-                            "motivo": "Adelanto superior a 120 minutos; pendiente de verificar"
-                        })
-                    else:
-                        adelantos.append({
-                            "tren": tren,
-                            "fuente": nombre_feed,
-                            "adelanto_minutos": adelanto_minutos
-                        })
-
-                for parada in actualizacion.get("stopTimeUpdate", []):
 
 @app.route("/api/detector", methods=["GET"])
 def detector():
