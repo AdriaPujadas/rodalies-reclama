@@ -501,12 +501,20 @@ def posiciones_trayecto():
         return jsonify({"origen": origen, "destino": destino, "fecha": fecha_texto,
                         "total_trenes_consultados": 0, "posiciones": []})
     schedules = {str(x.get("trip_id", "")): x for x in horarios}
+    # Renfe's VehiclePosition feed may use a different trip_id namespace.
+    # A fallback is allowed only when the vehicle ID embedded in the static
+    # GTFS trip_id matches vehicle.vehicle.id and the feed service date is verified.
+    schedules_by_vehicle = {}
+    for scheduled_trip_id, schedule in schedules.items():
+        vehicle_match = re.search(r"X(\\d+)R\\d+$", scheduled_trip_id)
+        if vehicle_match:
+            schedules_by_vehicle.setdefault(vehicle_match.group(1), []).append(schedule)
     feeds = {
         "Cercanías": "https://gtfsrt.renfe.com/vehicle_positions.json",
         "Media/Larga distancia": "https://gtfsrt.renfe.com/vehicle_positions_LD.json"
     }
     positions, errors, feed_info = [], {}, {}
-    no_date, no_coords = 0, 0
+    no_date, no_coords, vehicle_matches, ambiguous_vehicle_matches = 0, 0, 0, 0
     for name, url in feeds.items():
         try:
             response = requests.get(url, timeout=20)
@@ -518,11 +526,11 @@ def posiciones_trayecto():
                 vehicle = entity.get("vehicle") or {}
                 trip = vehicle.get("trip") or {}
                 trip_id = str(trip.get("tripId", "") or "")
-                if trip_id not in schedules:
-                    continue
-                # Prefer the explicit GTFS-RT startDate. Some Renfe feeds omit it;
-                # in that case, accept only an exact trip_id plus that vehicle's
-                # own timestamp falling on the requested local service date.
+                vehicle_id = str((vehicle.get("vehicle") or {}).get("id", "") or "").strip()
+                exact_schedule = schedules.get(trip_id)
+                # Prefer the explicit GTFS-RT startDate / date suffix, then the
+                # vehicle's own timestamp. A vehicle-ID fallback never bypasses
+                # this service-date check.
                 service_date, date_source = parse_rt_service_date(trip)
                 vehicle_ts = vehicle.get("timestamp")
                 try:
@@ -536,6 +544,19 @@ def posiciones_trayecto():
                     date_source = "vehicle.timestamp (Europe/Madrid)"
                 if service_date != fecha_texto:
                     no_date += 1
+                    continue
+                schedule = exact_schedule
+                association_method = "trip_id_exacto"
+                if schedule is None and vehicle_id:
+                    vehicle_candidates = schedules_by_vehicle.get(vehicle_id, [])
+                    if len(vehicle_candidates) == 1:
+                        schedule = vehicle_candidates[0]
+                        association_method = "vehicle_id_exacto_con_fecha_verificada"
+                        vehicle_matches += 1
+                    elif len(vehicle_candidates) > 1:
+                        ambiguous_vehicle_matches += 1
+                        continue
+                if schedule is None:
                     continue
                 pos = vehicle.get("position") or {}
                 lat, lon = pos.get("latitude"), pos.get("longitude")
@@ -555,9 +576,10 @@ def posiciones_trayecto():
                     ts = None
                 age_delta = int(time.time()) - ts if ts else None
                 age = max(0, age_delta) if age_delta is not None else None
-                schedule = schedules[trip_id]
                 positions.append({
-                    "trip_id": trip_id, "linea": schedule.get("linea", ""),
+                    "trip_id": str(schedule.get("trip_id", trip_id)), "trip_id_feed": trip_id,
+                    "metodo_asociacion": association_method,
+                    "linea": schedule.get("linea", ""),
                     "origen": schedule.get("origen", origen), "destino": schedule.get("destino", destino),
                     "salida_teorica": schedule.get("salida_teorica", ""),
                     "llegada_teorica": schedule.get("llegada_teorica", ""),
@@ -567,7 +589,7 @@ def posiciones_trayecto():
                         "reciente" if age is not None and age <= 300 else
                         "antigua" if age is not None else "sin_timestamp"),
                     "estado_vehiculo": vehicle.get("currentStatus"), "stop_id": vehicle.get("stopId"),
-                    "vehicle_id": (vehicle.get("vehicle") or {}).get("id"),
+                    "vehicle_id": vehicle_id,
                     "fuente": name, "fecha_identificada_por": date_source
                 })
         except requests.RequestException as exc:
@@ -697,6 +719,8 @@ def posiciones_trayecto():
         "fuente_posiciones": "Feeds GTFS-Realtime VehiclePosition de Renfe",
         "total_trenes_consultados": len(horarios), "total_posiciones_disponibles": len(result),
         "posiciones": result, "feeds": feed_info, "errores_feeds": errors,
+        "coincidencias_por_vehicle_id": vehicle_matches,
+        "coincidencias_ambiguas_por_vehicle_id": ambiguous_vehicle_matches,
         "coincidencias_sin_fecha_verificable": no_date, "coincidencias_sin_coordenadas": no_coords,
         "nota": "Solo se muestran posiciones con trip_id exacto y fecha verificable: startDate del feed o, si falta, timestamp propio del vehículo en Europe/Madrid. No se interpola ni inventa ninguna ubicación."
     })
