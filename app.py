@@ -479,6 +479,106 @@ def trips():
             "detalle": str(exc)
         }), 502
 
+
+
+@app.get("/api/posiciones-trayecto")
+def posiciones_trayecto():
+    origen = request.args.get("origin", "").strip()
+    destino = request.args.get("destination", "").strip()
+    fecha_texto = request.args.get("date", "").strip()
+    if not origen or not destino or not fecha_texto:
+        return jsonify({"error": "Indica origin, destination y date (AAAA-MM-DD)."}), 400
+    try:
+        fecha_consulta = date.fromisoformat(fecha_texto)
+    except ValueError:
+        return jsonify({"error": "La fecha debe tener formato AAAA-MM-DD."}), 400
+    try:
+        horarios = get_gtfs_route_schedules(origen, destino, fecha_consulta)
+    except requests.RequestException:
+        app.logger.exception("Error consultando GTFS para posiciones")
+        return jsonify({"error": "No se pudo consultar el horario oficial GTFS."}), 502
+    except (ValueError, KeyError, TypeError):
+        app.logger.exception("Error interpretando GTFS para posiciones")
+        return jsonify({"error": "No se pudo interpretar el horario oficial."}), 502
+    if not horarios:
+        return jsonify({"origen": origen, "destino": destino, "fecha": fecha_texto,
+                        "total_trenes_consultados": 0, "posiciones": []})
+    schedules = {str(x.get("trip_id", "")): x for x in horarios}
+    feeds = {
+        "Cercanías": "https://gtfsrt.renfe.com/vehicle_positions.json",
+        "Media/Larga distancia": "https://gtfsrt.renfe.com/vehicle_positions_LD.json"
+    }
+    positions, errors, feed_info = [], {}, {}
+    no_date, no_coords = 0, 0
+    for name, url in feeds.items():
+        try:
+            response = requests.get(url, timeout=20)
+            response.raise_for_status()
+            feed = response.json()
+            header_ts = (feed.get("header") or {}).get("timestamp")
+            feed_info[name] = {"timestamp": header_ts, "entidades": len(feed.get("entity", []) or [])}
+            for entity in feed.get("entity", []) or []:
+                vehicle = entity.get("vehicle") or {}
+                trip = vehicle.get("trip") or {}
+                trip_id = str(trip.get("tripId", "") or "")
+                if trip_id not in schedules:
+                    continue
+                service_date, date_source = parse_rt_service_date(trip)
+                if service_date != fecha_texto:
+                    no_date += 1
+                    continue
+                pos = vehicle.get("position") or {}
+                lat, lon = pos.get("latitude"), pos.get("longitude")
+                if lat is None or lon is None:
+                    no_coords += 1
+                    continue
+                try:
+                    lat, lon = float(lat), float(lon)
+                except (TypeError, ValueError):
+                    continue
+                if not (-90 <= lat <= 90 and -180 <= lon <= 180):
+                    continue
+                ts = vehicle.get("timestamp") or header_ts
+                try:
+                    ts = int(ts) if ts is not None else None
+                except (TypeError, ValueError):
+                    ts = None
+                age = max(0, int(time.time()) - ts) if ts else None
+                schedule = schedules[trip_id]
+                positions.append({
+                    "trip_id": trip_id, "linea": schedule.get("linea", ""),
+                    "origen": schedule.get("origen", origen), "destino": schedule.get("destino", destino),
+                    "salida_teorica": schedule.get("salida_teorica", ""),
+                    "llegada_teorica": schedule.get("llegada_teorica", ""),
+                    "latitude": lat, "longitude": lon, "timestamp": ts, "edad_segundos": age,
+                    "estado_antiguedad": ("actual" if age is not None and age <= 120 else
+                        "reciente" if age is not None and age <= 300 else
+                        "antigua" if age is not None else "sin_timestamp"),
+                    "estado_vehiculo": vehicle.get("currentStatus"), "stop_id": vehicle.get("stopId"),
+                    "vehicle_id": (vehicle.get("vehicle") or {}).get("id"),
+                    "fuente": name, "fecha_identificada_por": date_source
+                })
+        except requests.RequestException as exc:
+            errors[name] = str(exc)
+        except (ValueError, TypeError, AttributeError) as exc:
+            errors[name] = str(exc)
+    unique = {}
+    for item in positions:
+        old = unique.get(item["trip_id"])
+        if old is None or (item.get("timestamp") or 0) > (old.get("timestamp") or 0):
+            unique[item["trip_id"]] = item
+    result = sorted(unique.values(), key=lambda x: x.get("salida_teorica", ""))
+    return jsonify({
+        "origen": origen, "destino": destino, "fecha": fecha_texto,
+        "fuente_horario": "GTFS estático oficial de Renfe",
+        "fuente_posiciones": "Feeds GTFS-Realtime VehiclePosition de Renfe",
+        "total_trenes_consultados": len(horarios), "total_posiciones_disponibles": len(result),
+        "posiciones": result, "feeds": feed_info, "errores_feeds": errors,
+        "coincidencias_sin_fecha_verificable": no_date, "coincidencias_sin_coordenadas": no_coords,
+        "nota": "Solo se muestran posiciones con trip_id exacto y fecha de servicio verificable. No se interpola ni inventa ninguna ubicación."
+    })
+
+
 @app.get("/api/debug")
 def debug():
     try:
