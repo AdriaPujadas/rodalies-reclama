@@ -703,6 +703,128 @@ def posiciones_trayecto():
 
 
 
+
+
+@app.route("/api/historico-gps", methods=["GET", "POST"])
+def historico_gps():
+    """Private server-side history for GPS observations of queried trains."""
+    supabase_url = os.environ.get("SUPABASE_URL", "").rstrip("/")
+    supabase_key = os.environ.get("SUPABASE_KEY", "")
+    if not supabase_url or not supabase_key:
+        return jsonify({"error": "Supabase no está configurado en el servidor."}), 503
+
+    table_url = f"{supabase_url}/rest/v1/gps_trayecto_capturas"
+    headers = {
+        "apikey": supabase_key,
+        "Authorization": f"Bearer {supabase_key}",
+        "Content-Type": "application/json"
+    }
+
+    if request.method == "POST":
+        data = request.get_json(silent=True) or {}
+        service_date = str(data.get("date", "")).strip()
+        origin = str(data.get("origin", "")).strip()
+        destination = str(data.get("destination", "")).strip()
+        positions = data.get("positions", [])
+        try:
+            date.fromisoformat(service_date)
+        except ValueError:
+            return jsonify({"error": "Fecha de servicio no válida."}), 400
+        if not origin or not destination or not isinstance(positions, list):
+            return jsonify({"error": "Faltan origen, destino o posiciones."}), 400
+        rows = []
+        captured_at = datetime.now(timezone.utc).isoformat()
+        for p in positions[:100]:
+            if not isinstance(p, dict):
+                continue
+            trip_id = str(p.get("trip_id", "")).strip()
+            try:
+                position_ts = int(p.get("timestamp"))
+                lat = float(p.get("latitude"))
+                lon = float(p.get("longitude"))
+            except (TypeError, ValueError):
+                continue
+            if not trip_id or not (-90 <= lat <= 90 and -180 <= lon <= 180):
+                continue
+            rows.append({
+                "captured_at": captured_at,
+                "service_date": service_date,
+                "origin": origin,
+                "destination": destination,
+                "trip_id": trip_id,
+                "line": str(p.get("linea") or "")[:40],
+                "scheduled_departure": str(p.get("salida_teorica") or "")[:20],
+                "scheduled_arrival": str(p.get("llegada_teorica") or "")[:20],
+                "latitude": lat,
+                "longitude": lon,
+                "position_timestamp": position_ts,
+                "vehicle_id": str(p.get("vehicle_id") or "")[:80] or None,
+                "stop_id": str(p.get("stop_id") or "")[:40] or None,
+                "vehicle_status": str(p.get("estado_vehiculo") or "")[:40] or None,
+                "feed_source": str(p.get("fuente") or "")[:80] or None,
+                "delay_state": str(p.get("estado_dato_retraso") or "")[:80] or None,
+                "destination_delay_seconds": p.get("retraso_llegada_destino_segundos"),
+                "trip_status": str(p.get("estado_viaje_tiempo_real") or "")[:80] or None,
+                "updated_stops": p.get("paradas_actualizadas") if isinstance(p.get("paradas_actualizadas"), list) else []
+            })
+        if not rows:
+            return jsonify({"status": "sin_datos", "guardados": 0, "mensaje": "No hay posiciones verificables que guardar."}), 200
+        try:
+            response = requests.post(
+                table_url,
+                params={"on_conflict": "trip_id,service_date,position_timestamp"},
+                headers={**headers, "Prefer": "resolution=ignore-duplicates,return=representation"},
+                json=rows,
+                timeout=25
+            )
+            response.raise_for_status()
+            inserted = response.json() if response.content else []
+            return jsonify({
+                "status": "ok",
+                "recibidos": len(rows),
+                "guardados": len(inserted) if isinstance(inserted, list) else 0,
+                "captured_at": captured_at,
+                "mensaje": "Observaciones GPS verificables guardadas; duplicados ignorados."
+            }), 201
+        except requests.RequestException:
+            app.logger.exception("Error guardando histórico GPS")
+            return jsonify({"error": "No se pudo guardar el histórico GPS en Supabase."}), 502
+
+    service_date = request.args.get("date", "").strip()
+    origin = request.args.get("origin", "").strip()
+    destination = request.args.get("destination", "").strip()
+    if not service_date or not origin or not destination:
+        return jsonify({"error": "Indica date, origin y destination."}), 400
+    try:
+        date.fromisoformat(service_date)
+    except ValueError:
+        return jsonify({"error": "Fecha de servicio no válida."}), 400
+    try:
+        response = requests.get(
+            table_url,
+            params={
+                "select": "captured_at,service_date,origin,destination,trip_id,line,scheduled_departure,scheduled_arrival,latitude,longitude,position_timestamp,vehicle_id,stop_id,vehicle_status,feed_source,delay_state,destination_delay_seconds,trip_status,updated_stops",
+                "service_date": f"eq.{service_date}",
+                "origin": f"eq.{origin}",
+                "destination": f"eq.{destination}",
+                "order": "position_timestamp.asc",
+                "limit": "2000"
+            },
+            headers=headers,
+            timeout=25
+        )
+        response.raise_for_status()
+        records = response.json()
+        return jsonify({
+            "status": "ok",
+            "total": len(records) if isinstance(records, list) else 0,
+            "registros": records if isinstance(records, list) else []
+        })
+    except requests.RequestException:
+        app.logger.exception("Error leyendo histórico GPS")
+        return jsonify({"error": "No se pudo consultar el histórico GPS en Supabase."}), 502
+
+
 @app.get("/api/diagnostico-trip-updates")
 def diagnostico_trip_updates():
     """Diagnóstico de coincidencias GTFS-RT por trip_id y vehicle_id; no calcula retrasos."""
