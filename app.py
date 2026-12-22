@@ -769,19 +769,35 @@ def diagnostico_posiciones_trayecto():
                 trip_id = str(trip.get("tripId", "") or "").strip()
                 if not trip_id:
                     without_trip += 1
-                    continue
-                ids.append(trip_id)
-                all_feed_ids.add(trip_id)
-                if len(examples) < 12:
+                else:
+                    ids.append(trip_id)
+                    all_feed_ids.add(trip_id)
+                if len(examples) < 20:
+                    position = vehicle.get("position") or {}
+                    vehicle_info = vehicle.get("vehicle") or {}
                     examples.append({
-                        "trip_id": trip_id,
+                        "entity_id": entity.get("id"),
+                        "trip_id": trip_id or None,
+                        "route_id": trip.get("routeId"),
+                        "start_time": trip.get("startTime"),
                         "start_date": trip.get("startDate"),
-                        "vehicle_id": (vehicle.get("vehicle") or {}).get("id"),
+                        "schedule_relationship": trip.get("scheduleRelationship"),
+                        "vehicle_id": vehicle_info.get("id"),
+                        "vehicle_label": vehicle_info.get("label"),
                         "timestamp": vehicle.get("timestamp"),
-                        "has_coordinates": bool(vehicle.get("position"))
+                        "current_stop_sequence": vehicle.get("currentStopSequence"),
+                        "stop_id": vehicle.get("stopId"),
+                        "current_status": vehicle.get("currentStatus"),
+                        "latitude": position.get("latitude"),
+                        "longitude": position.get("longitude"),
+                        "bearing": position.get("bearing"),
+                        "speed": position.get("speed"),
+                        "has_coordinates": bool(position)
                     })
+            feed_header = feed.get("header") or {}
             feed_results[name] = {
                 "estado": "ok",
+                "feed_timestamp": feed_header.get("timestamp"),
                 "entidades": len(entities),
                 "entidades_con_trip_id": len(ids),
                 "entidades_sin_trip_id": without_trip,
