@@ -643,8 +643,12 @@ def posiciones_trayecto():
         if not matched:
             item["retraso_llegada_destino_segundos"] = None
             item["estado_viaje_tiempo_real"] = "sin_coincidencia_verificable"
+            item["estado_dato_retraso"] = "sin_actualizacion_del_viaje"
             item["fuente_retraso"] = None
+            item["paradas_actualizadas"] = []
+            item["parada_destino_suprimida"] = False
             continue
+
         update = matched["update"]
         destination_id = str(schedules[item["trip_id"]].get("destino_stop_id", ""))
         stop_updates = update.get("stopTimeUpdate", []) or []
@@ -659,12 +663,28 @@ def posiciones_trayecto():
             delay_seconds = arrival.get("delay")
             if delay_seconds is None:
                 delay_seconds = departure.get("delay")
+
         item["retraso_llegada_destino_segundos"] = delay_seconds
         item["estado_viaje_tiempo_real"] = (
             (update.get("trip") or {}).get("scheduleRelationship", "SCHEDULED")
         )
+        item["estado_dato_retraso"] = (
+            "retraso_disponible" if delay_seconds is not None else
+            "parada_destino_sin_dato" if destination_updates else
+            "actualizacion_sin_parada_destino"
+        )
         item["fuente_retraso"] = matched["feed"]
+        item["fecha_identificada_por_trip_update"] = matched["fecha_identificada_por"]
         item["timestamp_actualizacion_tiempo_real"] = matched["timestamp"]
+        item["paradas_actualizadas"] = [
+            {
+                "stop_id": stop.get("stopId"),
+                "arrival_delay_segundos": (stop.get("arrival") or {}).get("delay"),
+                "departure_delay_segundos": (stop.get("departure") or {}).get("delay"),
+                "schedule_relationship": stop.get("scheduleRelationship")
+            }
+            for stop in stop_updates[:30]
+        ]
         item["parada_destino_suprimida"] = any(
             str(stop.get("stopId", "")) == destination_id
             and stop.get("scheduleRelationship") == "SKIPPED"
