@@ -705,6 +705,88 @@ def posiciones_trayecto():
 
 
 
+@app.get("/api/diagnostico-posiciones-trayecto")
+def diagnostico_posiciones_trayecto():
+    """Compare static GTFS trip_ids with IDs exposed by Renfe VehiclePositions."""
+    origen = request.args.get("origin", "").strip()
+    destino = request.args.get("destination", "").strip()
+    fecha_texto = request.args.get("date", "").strip()
+    if not origen or not destino or not fecha_texto:
+        return jsonify({"error": "Indica origin, destination y date (AAAA-MM-DD)."}), 400
+    try:
+        fecha_consulta = date.fromisoformat(fecha_texto)
+        horarios = get_gtfs_route_schedules(origen, destino, fecha_consulta)
+    except ValueError as exc:
+        return jsonify({"error": str(exc)}), 400
+    except (requests.RequestException, KeyError, TypeError, zipfile.BadZipFile):
+        app.logger.exception("Error preparando diagnóstico de IDs GPS")
+        return jsonify({"error": "No se pudo consultar el horario GTFS."}), 502
+
+    scheduled_ids = {str(item.get("trip_id", "")).strip() for item in horarios}
+    scheduled_ids.discard("")
+    feeds = {
+        "Cercanías": "https://gtfsrt.renfe.com/vehicle_positions.json",
+        "Media/Larga distancia": "https://gtfsrt.renfe.com/vehicle_positions_LD.json"
+    }
+    feed_results = {}
+    all_feed_ids = set()
+    for name, url in feeds.items():
+        try:
+            response = requests.get(url, timeout=20)
+            response.raise_for_status()
+            feed = response.json()
+            entities = feed.get("entity", []) or []
+            ids = []
+            without_trip = 0
+            examples = []
+            for entity in entities:
+                vehicle = entity.get("vehicle") or {}
+                trip = vehicle.get("trip") or {}
+                trip_id = str(trip.get("tripId", "") or "").strip()
+                if not trip_id:
+                    without_trip += 1
+                    continue
+                ids.append(trip_id)
+                all_feed_ids.add(trip_id)
+                if len(examples) < 12:
+                    examples.append({
+                        "trip_id": trip_id,
+                        "start_date": trip.get("startDate"),
+                        "vehicle_id": (vehicle.get("vehicle") or {}).get("id"),
+                        "timestamp": vehicle.get("timestamp"),
+                        "has_coordinates": bool(vehicle.get("position"))
+                    })
+            feed_results[name] = {
+                "estado": "ok",
+                "entidades": len(entities),
+                "entidades_con_trip_id": len(ids),
+                "entidades_sin_trip_id": without_trip,
+                "coincidencias_trip_id_exacto": len(scheduled_ids.intersection(ids)),
+                "ejemplos": examples
+            }
+        except (requests.RequestException, ValueError, TypeError, AttributeError) as exc:
+            feed_results[name] = {"estado": "error", "detalle": str(exc)}
+
+    exact = sorted(scheduled_ids.intersection(all_feed_ids))
+    return jsonify({
+        "origen": origen,
+        "destino": destino,
+        "fecha": fecha_texto,
+        "total_trenes_programados": len(scheduled_ids),
+        "total_trip_id_distintos_en_feeds": len(all_feed_ids),
+        "coincidencias_trip_id_exacto": len(exact),
+        "trip_id_coincidentes": exact[:50],
+        "trip_id_programados_no_encontrados_en_feeds": sorted(scheduled_ids - all_feed_ids)[:50],
+        "trip_id_en_feeds_no_programados_en_trayecto": sorted(all_feed_ids - scheduled_ids)[:50],
+        "feeds": feed_results,
+        "muestra_trip_id_programados": sorted(scheduled_ids)[:50],
+        "nota": "Diagnóstico de identificadores únicamente. No relaja el filtro GPS, no estima posiciones y no modifica el histórico."
+    })
+
+
+
+
+
 @app.route("/api/historico-gps", methods=["GET", "POST"])
 def historico_gps():
     """Private server-side history for GPS observations of queried trains."""
