@@ -598,6 +598,15 @@ def posiciones_trayecto():
         with ThreadPoolExecutor(max_workers=2) as pool:
             fetched = list(pool.map(fetch_update_feed, update_feeds.items()))
         for feed_name, feed in fetched:
+            feed_header_ts = (feed.get("header") or {}).get("timestamp")
+            try:
+                feed_header_ts = int(feed_header_ts) if feed_header_ts is not None else None
+            except (TypeError, ValueError):
+                feed_header_ts = None
+            feed_header_date = (
+                datetime.fromtimestamp(feed_header_ts, ZoneInfo("Europe/Madrid")).date().isoformat()
+                if feed_header_ts is not None else None
+            )
             for entity in feed.get("entity", []) or []:
                 update = entity.get("tripUpdate") or {}
                 trip = update.get("trip") or {}
@@ -613,6 +622,12 @@ def posiciones_trayecto():
                         update_ts, ZoneInfo("Europe/Madrid")
                     ).date().isoformat()
                     date_source = "tripUpdate.timestamp (Europe/Madrid)"
+                # Last-resort date evidence: the exact trip_id is present in
+                # the current feed snapshot and its header timestamp is on the
+                # requested local service date. Never use this for a different date.
+                if service_date is None and feed_header_date == fecha_texto:
+                    service_date = feed_header_date
+                    date_source = "feed.header.timestamp (Europe/Madrid)"
                 if service_date != fecha_texto or not update_trip_id:
                     continue
                 updates_by_trip[update_trip_id] = {
