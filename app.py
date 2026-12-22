@@ -9,7 +9,7 @@ import hashlib
 import re
 from datetime import date, datetime, timezone
 from zoneinfo import ZoneInfo
-from flask import Flask, jsonify, request
+from flask import Flask, jsonify, request, send_from_directory
 
 app = Flask(__name__)
 _ultima_captura_monotonic = 0
@@ -284,12 +284,7 @@ def active_service(service_id, travel_date, calendars, exceptions):
 
 @app.get("/")
 def home():
-    return jsonify({
-        "app": "Rodalies Reclama",
-        "status": "API activa",
-        "endpoint": "/api/trips",
-        "required": ["origin", "destination", "date"]
-    })
+    return send_from_directory(app.root_path, "index.html")
 
 
 @app.get("/api/test")
