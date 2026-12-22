@@ -524,7 +524,20 @@ def posiciones_trayecto():
                 trip_id = str(trip.get("tripId", "") or "")
                 if trip_id not in schedules:
                     continue
+                # Prefer the explicit GTFS-RT startDate. Some Renfe feeds omit it;
+                # in that case, accept only an exact trip_id plus that vehicle's
+                # own timestamp falling on the requested local service date.
                 service_date, date_source = parse_rt_service_date(trip)
+                vehicle_ts = vehicle.get("timestamp")
+                try:
+                    vehicle_ts = int(vehicle_ts) if vehicle_ts is not None else None
+                except (TypeError, ValueError):
+                    vehicle_ts = None
+                if service_date is None and vehicle_ts is not None:
+                    service_date = datetime.fromtimestamp(
+                        vehicle_ts, ZoneInfo("Europe/Madrid")
+                    ).date().isoformat()
+                    date_source = "vehicle.timestamp (Europe/Madrid)"
                 if service_date != fecha_texto:
                     no_date += 1
                     continue
@@ -539,12 +552,13 @@ def posiciones_trayecto():
                     continue
                 if not (-90 <= lat <= 90 and -180 <= lon <= 180):
                     continue
-                ts = vehicle.get("timestamp") or header_ts
+                ts = vehicle_ts or header_ts
                 try:
                     ts = int(ts) if ts is not None else None
                 except (TypeError, ValueError):
                     ts = None
-                age = max(0, int(time.time()) - ts) if ts else None
+                age_delta = int(time.time()) - ts if ts else None
+                age = max(0, age_delta) if age_delta is not None else None
                 schedule = schedules[trip_id]
                 positions.append({
                     "trip_id": trip_id, "linea": schedule.get("linea", ""),
@@ -552,7 +566,8 @@ def posiciones_trayecto():
                     "salida_teorica": schedule.get("salida_teorica", ""),
                     "llegada_teorica": schedule.get("llegada_teorica", ""),
                     "latitude": lat, "longitude": lon, "timestamp": ts, "edad_segundos": age,
-                    "estado_antiguedad": ("actual" if age is not None and age <= 120 else
+                    "estado_antiguedad": ("timestamp_futuro" if age_delta is not None and age_delta < -60 else
+                        "actual" if age is not None and age <= 120 else
                         "reciente" if age is not None and age <= 300 else
                         "antigua" if age is not None else "sin_timestamp"),
                     "estado_vehiculo": vehicle.get("currentStatus"), "stop_id": vehicle.get("stopId"),
@@ -576,7 +591,7 @@ def posiciones_trayecto():
         "total_trenes_consultados": len(horarios), "total_posiciones_disponibles": len(result),
         "posiciones": result, "feeds": feed_info, "errores_feeds": errors,
         "coincidencias_sin_fecha_verificable": no_date, "coincidencias_sin_coordenadas": no_coords,
-        "nota": "Solo se muestran posiciones con trip_id exacto y fecha de servicio verificable. No se interpola ni inventa ninguna ubicación."
+        "nota": "Solo se muestran posiciones con trip_id exacto y fecha verificable: startDate del feed o, si falta, timestamp propio del vehículo en Europe/Madrid. No se interpola ni inventa ninguna ubicación."
     })
 
 
