@@ -506,7 +506,7 @@ def posiciones_trayecto():
     # GTFS trip_id matches vehicle.vehicle.id and the feed service date is verified.
     schedules_by_vehicle = {}
     for scheduled_trip_id, schedule in schedules.items():
-        vehicle_match = re.search(r"X(\\d+)R\\d+$", scheduled_trip_id)
+        vehicle_match = re.search(r"X(\d+)R\d+$", scheduled_trip_id)
         if vehicle_match:
             schedules_by_vehicle.setdefault(vehicle_match.group(1), []).append(schedule)
     feeds = {
