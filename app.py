@@ -301,10 +301,11 @@ def test():
 def version():
     return jsonify({
         "app": "Rodalies Reclama",
-        "version": "0.3.0",
-        "estado": "detector_fecha_y_cruce_gtfs",
+        "version": "0.4.0-gps",
+        "estado": "seguimiento_gps_por_trayecto_consultado",
         "funciones": {
             "horario_teorico_gtfs": True,
+            "posiciones_gps_por_trayecto": True,
             "captura_gtfs_rt": True,
             "cruce_gtfs_rt_por_trip_id_exacto": True,
             "avisos_oficiales": True,
