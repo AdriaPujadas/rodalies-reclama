@@ -787,7 +787,13 @@ def historico_gps():
                 "captured_at": captured_at,
                 "mensaje": "Observaciones GPS verificables guardadas; duplicados ignorados."
             }), 201
-        except requests.RequestException:
+        except requests.RequestException as exc:
+            upstream = getattr(exc, "response", None)
+            if upstream is not None:
+                app.logger.error(
+                    "Supabase GPS POST rechazado: status=%s body=%s",
+                    upstream.status_code, (upstream.text or "")[:1000]
+                )
             app.logger.exception("Error guardando histórico GPS")
             return jsonify({"error": "No se pudo guardar el histórico GPS en Supabase."}), 502
 
@@ -821,7 +827,13 @@ def historico_gps():
             "total": len(records) if isinstance(records, list) else 0,
             "registros": records if isinstance(records, list) else []
         })
-    except requests.RequestException:
+    except requests.RequestException as exc:
+        upstream = getattr(exc, "response", None)
+        if upstream is not None:
+            app.logger.error(
+                "Supabase GPS GET rechazado: status=%s body=%s",
+                upstream.status_code, (upstream.text or "")[:1000]
+            )
         app.logger.exception("Error leyendo histórico GPS")
         return jsonify({"error": "No se pudo consultar el histórico GPS en Supabase."}), 502
 
