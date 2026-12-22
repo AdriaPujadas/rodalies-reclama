@@ -714,9 +714,10 @@ def historico_gps():
         return jsonify({"error": "Supabase no está configurado en el servidor."}), 503
 
     table_url = f"{supabase_url}/rest/v1/gps_trayecto_capturas"
+    # Supabase sb_secret_* keys are API keys, not JWTs.
+    # Send them only through the apikey header.
     headers = {
         "apikey": supabase_key,
-        "Authorization": f"Bearer {supabase_key}",
         "Content-Type": "application/json"
     }
 
