@@ -667,6 +667,94 @@ def posiciones_trayecto():
     })
 
 
+
+@app.get("/api/diagnostico-trip-updates")
+def diagnostico_trip_updates():
+    """Diagnóstico de coincidencias GTFS-RT por trip_id y vehicle_id; no calcula retrasos."""
+    trip_id_consulta = request.args.get("trip_id", "").strip()
+    vehicle_id_consulta = request.args.get("vehicle_id", "").strip()
+    fecha_consulta = request.args.get("date", "").strip()
+    if not trip_id_consulta or not fecha_consulta:
+        return jsonify({"error": "Indica trip_id y date (AAAA-MM-DD).", "ejemplo": "/api/diagnostico-trip-updates?trip_id=...&vehicle_id=...&date=AAAA-MM-DD"}), 400
+    try:
+        date.fromisoformat(fecha_consulta)
+    except ValueError:
+        return jsonify({"error": "La fecha debe tener formato AAAA-MM-DD."}), 400
+
+    feeds = {
+        "Cercanías": "https://gtfsrt.renfe.com/trip_updates.json",
+        "Media/Larga distancia": "https://gtfsrt.renfe.com/trip_updates_LD.json"
+    }
+    resultados, errores, info = [], {}, {}
+    for nombre, url in feeds.items():
+        try:
+            response = requests.get(url, timeout=15)
+            response.raise_for_status()
+            feed = response.json()
+            info[nombre] = {
+                "timestamp_feed": (feed.get("header") or {}).get("timestamp"),
+                "entidades": len(feed.get("entity", []) or [])
+            }
+            for entity in feed.get("entity", []) or []:
+                update = entity.get("tripUpdate") or {}
+                trip = update.get("trip") or {}
+                trip_id_feed = str(trip.get("tripId", "") or "")
+                vehicle = update.get("vehicle") or {}
+                vehicle_id_feed = str(vehicle.get("id", "") or "")
+                exacto = trip_id_feed == trip_id_consulta
+                mismo_vehiculo = bool(vehicle_id_consulta and vehicle_id_feed == vehicle_id_consulta)
+                if not exacto and not mismo_vehiculo:
+                    continue
+                service_date, date_source = parse_rt_service_date(trip)
+                update_ts = update.get("timestamp")
+                try:
+                    update_ts = int(update_ts) if update_ts is not None else None
+                except (TypeError, ValueError):
+                    update_ts = None
+                fecha_por_timestamp = None
+                if update_ts is not None:
+                    fecha_por_timestamp = datetime.fromtimestamp(
+                        update_ts, ZoneInfo("Europe/Madrid")
+                    ).date().isoformat()
+                resultados.append({
+                    "feed": nombre,
+                    "coincide_trip_id": exacto,
+                    "coincide_vehicle_id": mismo_vehiculo,
+                    "trip_id_feed": trip_id_feed or None,
+                    "vehicle_id_feed": vehicle_id_feed or None,
+                    "start_date": trip.get("startDate"),
+                    "fecha_servicio_interpretada": service_date,
+                    "origen_fecha": date_source,
+                    "timestamp_update": update_ts,
+                    "fecha_timestamp_madrid": fecha_por_timestamp,
+                    "fecha_solicitada_coincide": service_date == fecha_consulta or (service_date is None and fecha_por_timestamp == fecha_consulta),
+                    "schedule_relationship": trip.get("scheduleRelationship"),
+                    "numero_paradas_actualizadas": len(update.get("stopTimeUpdate", []) or []),
+                    "paradas": [
+                        {
+                            "stop_id": stop.get("stopId"),
+                            "arrival_delay": (stop.get("arrival") or {}).get("delay"),
+                            "departure_delay": (stop.get("departure") or {}).get("delay"),
+                            "schedule_relationship": stop.get("scheduleRelationship")
+                        }
+                        for stop in (update.get("stopTimeUpdate", []) or [])[:12]
+                    ]
+                })
+        except (requests.RequestException, ValueError, TypeError, AttributeError) as exc:
+            errores[nombre] = str(exc)
+
+    return jsonify({
+        "trip_id_consultado": trip_id_consulta,
+        "vehicle_id_consultado": vehicle_id_consulta or None,
+        "fecha_consultada": fecha_consulta,
+        "coincidencias": resultados,
+        "total_coincidencias": len(resultados),
+        "feeds": info,
+        "errores": errores,
+        "nota": "Una coincidencia solo por vehicle_id es orientativa; no demuestra que sea el mismo viaje. Este diagnóstico no declara retrasos."
+    })
+
+
 @app.get("/api/debug")
 def debug():
     try:
