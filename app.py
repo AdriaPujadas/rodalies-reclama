@@ -6,6 +6,7 @@ import zipfile
 import json
 import time
 import hashlib
+from concurrent.futures import ThreadPoolExecutor
 import re
 from datetime import date, datetime, timezone
 from zoneinfo import ZoneInfo
@@ -579,6 +580,82 @@ def posiciones_trayecto():
         if old is None or (item.get("timestamp") or 0) > (old.get("timestamp") or 0):
             unique[item["trip_id"]] = item
     result = sorted(unique.values(), key=lambda x: x.get("salida_teorica", ""))
+
+    # Enrich only exact trip_id + verifiable service-date matches from TripUpdates.
+    update_feeds = {
+        "Cercanías": "https://gtfsrt.renfe.com/trip_updates.json",
+        "Media/Larga distancia": "https://gtfsrt.renfe.com/trip_updates_LD.json"
+    }
+
+    def fetch_update_feed(item):
+        feed_name, feed_url = item
+        response = requests.get(feed_url, timeout=15)
+        response.raise_for_status()
+        return feed_name, response.json()
+
+    updates_by_trip = {}
+    try:
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            fetched = list(pool.map(fetch_update_feed, update_feeds.items()))
+        for feed_name, feed in fetched:
+            for entity in feed.get("entity", []) or []:
+                update = entity.get("tripUpdate") or {}
+                trip = update.get("trip") or {}
+                update_trip_id = str(trip.get("tripId", "") or "")
+                service_date, date_source = parse_rt_service_date(trip)
+                update_ts = update.get("timestamp")
+                try:
+                    update_ts = int(update_ts) if update_ts is not None else None
+                except (TypeError, ValueError):
+                    update_ts = None
+                if service_date is None and update_ts is not None:
+                    service_date = datetime.fromtimestamp(
+                        update_ts, ZoneInfo("Europe/Madrid")
+                    ).date().isoformat()
+                    date_source = "tripUpdate.timestamp (Europe/Madrid)"
+                if service_date != fecha_texto or not update_trip_id:
+                    continue
+                updates_by_trip[update_trip_id] = {
+                    "update": update, "feed": feed_name,
+                    "fecha_identificada_por": date_source,
+                    "timestamp": update_ts
+                }
+    except (requests.RequestException, ValueError, TypeError, AttributeError) as exc:
+        errors["TripUpdates"] = str(exc)
+
+    for item in result:
+        matched = updates_by_trip.get(item["trip_id"])
+        if not matched:
+            item["retraso_llegada_destino_segundos"] = None
+            item["estado_viaje_tiempo_real"] = "sin_coincidencia_verificable"
+            item["fuente_retraso"] = None
+            continue
+        update = matched["update"]
+        destination_id = str(schedules[item["trip_id"]].get("destino_stop_id", ""))
+        stop_updates = update.get("stopTimeUpdate", []) or []
+        destination_updates = [
+            stop for stop in stop_updates
+            if str(stop.get("stopId", "")) == destination_id
+        ]
+        delay_seconds = None
+        if destination_updates:
+            arrival = destination_updates[0].get("arrival", {}) or {}
+            departure = destination_updates[0].get("departure", {}) or {}
+            delay_seconds = arrival.get("delay")
+            if delay_seconds is None:
+                delay_seconds = departure.get("delay")
+        item["retraso_llegada_destino_segundos"] = delay_seconds
+        item["estado_viaje_tiempo_real"] = (
+            (update.get("trip") or {}).get("scheduleRelationship", "SCHEDULED")
+        )
+        item["fuente_retraso"] = matched["feed"]
+        item["timestamp_actualizacion_tiempo_real"] = matched["timestamp"]
+        item["parada_destino_suprimida"] = any(
+            str(stop.get("stopId", "")) == destination_id
+            and stop.get("scheduleRelationship") == "SKIPPED"
+            for stop in stop_updates
+        )
+
     return jsonify({
         "origen": origen, "destino": destino, "fecha": fecha_texto,
         "fuente_horario": "GTFS estático oficial de Renfe",
