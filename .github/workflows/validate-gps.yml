@@ -1,0 +1,54 @@
+name: Validate Rodalies Reclama GPS branch
+
+on:
+  push:
+    branches:
+      - version-0.4-gps
+  pull_request:
+    branches:
+      - version-0.4-gps
+
+jobs:
+  syntax:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Check Python syntax
+        run: python -m py_compile app.py
+      - name: Check embedded JavaScript syntax
+        shell: bash
+        run: |
+          python - <<'PY'
+          from html.parser import HTMLParser
+          from pathlib import Path
+
+          class Scripts(HTMLParser):
+              def __init__(self):
+                  super().__init__()
+                  self.inline = []
+                  self.current = None
+                  self.external = False
+
+              def handle_starttag(self, tag, attrs):
+                  if tag.lower() == "script":
+                      self.external = any(k.lower() == "src" for k, _ in attrs)
+                      self.current = [] if not self.external else None
+
+              def handle_data(self, data):
+                  if self.current is not None:
+                      self.current.append(data)
+
+              def handle_endtag(self, tag):
+                  if tag.lower() == "script":
+                      if self.current is not None:
+                          self.inline.append("".join(self.current))
+                      self.current = None
+                      self.external = False
+
+          parser = Scripts()
+          parser.feed(Path("index.html").read_text(encoding="utf-8"))
+          if not parser.inline:
+              raise SystemExit("No se encontró JavaScript inline")
+          Path("/tmp/rodalies-inline.js").write_text("\n".join(parser.inline), encoding="utf-8")
+          PY
+          node --check /tmp/rodalies-inline.js
