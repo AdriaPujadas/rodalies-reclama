@@ -478,6 +478,125 @@ def trips():
 
 
 
+@app.get("/api/recorrido-teorico-trayecto")
+def recorrido_teorico_trayecto():
+    """Return official GTFS route geometry, never a live train position."""
+    origen = request.args.get("origin", "").strip()
+    destino = request.args.get("destination", "").strip()
+    fecha_texto = request.args.get("date", "").strip()
+    if not origen or not destino or not fecha_texto:
+        return jsonify({"error": "Indica origin, destination y date (AAAA-MM-DD)."}), 400
+    try:
+        fecha_consulta = date.fromisoformat(fecha_texto)
+        horarios = get_gtfs_route_schedules(origen, destino, fecha_consulta)
+        if not horarios:
+            return jsonify({
+                "origen": origen, "destino": destino, "fecha": fecha_texto,
+                "fuente": "GTFS estático oficial de Renfe",
+                "tipo_dato": "recorrido_teorico", "total_trenes": 0,
+                "geometria_disponible": False, "puntos": [],
+                "nota": "No hay servicios programados para ese trayecto y fecha."
+            })
+        trip_ids = {str(item.get("trip_id", "")) for item in horarios}
+        with get_gtfs() as zf:
+            trips = {
+                row.get("trip_id", ""): row
+                for row in iter_csv(zf, "trips.txt")
+                if row.get("trip_id", "") in trip_ids
+            }
+            stops = {
+                str(row.get("stop_id", "")): row
+                for row in iter_csv(zf, "stops.txt")
+            }
+            shape_ids = sorted({
+                str(row.get("shape_id", "")).strip()
+                for row in trips.values() if row.get("shape_id")
+            })
+            shape_rows = []
+            if shape_ids:
+                wanted_shapes = set(shape_ids)
+                for row in iter_csv(zf, "shapes.txt"):
+                    if str(row.get("shape_id", "")).strip() in wanted_shapes:
+                        try:
+                            lat = float(row.get("shape_pt_lat", ""))
+                            lon = float(row.get("shape_pt_lon", ""))
+                            seq = int(row.get("shape_pt_sequence", "0"))
+                        except (TypeError, ValueError):
+                            continue
+                        shape_rows.append({
+                            "shape_id": str(row.get("shape_id", "")).strip(),
+                            "sequence": seq, "lat": lat, "lon": lon
+                        })
+
+            if shape_rows:
+                chosen_shape = max(
+                    shape_ids,
+                    key=lambda sid: sum(1 for point in shape_rows if point["shape_id"] == sid)
+                )
+                points = [
+                    {"lat": point["lat"], "lon": point["lon"]}
+                    for point in sorted(
+                        (p for p in shape_rows if p["shape_id"] == chosen_shape),
+                        key=lambda p: p["sequence"]
+                    )
+                ]
+                # Bound response size while preserving the full route's extent.
+                if len(points) > 500:
+                    step = (len(points) - 1) / 499
+                    points = [points[round(i * step)] for i in range(500)]
+                return jsonify({
+                    "origen": origen, "destino": destino, "fecha": fecha_texto,
+                    "fuente": "shapes.txt del GTFS estático oficial de Renfe",
+                    "tipo_dato": "recorrido_teorico_no_posicion_del_tren",
+                    "geometria_disponible": True, "metodo": "shape_id",
+                    "shape_id": chosen_shape, "total_trenes": len(horarios),
+                    "total_shape_ids": len(shape_ids), "total_puntos": len(points),
+                    "puntos": points,
+                    "nota": "Esta línea representa el trazado ferroviario programado. No indica dónde está un tren ni confirma su circulación."
+                })
+
+            # If shapes.txt is absent, use ordered station coordinates from one
+            # scheduled trip. This is a station-to-station schematic, not track geometry.
+            representative_id = str(horarios[0].get("trip_id", ""))
+            stop_rows = []
+            for row in iter_csv(zf, "stop_times.txt"):
+                if row.get("trip_id") != representative_id:
+                    continue
+                stop = stops.get(str(row.get("stop_id", "")), {})
+                try:
+                    lat = float(stop.get("stop_lat", ""))
+                    lon = float(stop.get("stop_lon", ""))
+                    sequence = int(row.get("stop_sequence", "0"))
+                except (TypeError, ValueError):
+                    continue
+                stop_rows.append({
+                    "sequence": sequence, "lat": lat, "lon": lon,
+                    "stop_id": str(row.get("stop_id", "")),
+                    "stop_name": stop.get("stop_name", "")
+                })
+            stop_rows.sort(key=lambda p: p["sequence"])
+            points = [
+                {"lat": p["lat"], "lon": p["lon"],
+                 "stop_id": p["stop_id"], "stop_name": p["stop_name"]}
+                for p in stop_rows
+            ]
+            return jsonify({
+                "origen": origen, "destino": destino, "fecha": fecha_texto,
+                "fuente": "Coordenadas de estaciones del GTFS estático oficial de Renfe",
+                "tipo_dato": "esquema_por_estaciones_no_geometria_de_via",
+                "geometria_disponible": False, "metodo": "coordenadas_estaciones",
+                "shapes_txt_disponible": bool(shape_ids),
+                "total_trenes": len(horarios), "total_puntos": len(points),
+                "puntos": points,
+                "nota": "La línea entre estaciones es solo esquemática; no sigue necesariamente las vías. No indica la posición de un tren."
+            })
+    except ValueError as exc:
+        return jsonify({"error": str(exc)}), 400
+    except (requests.RequestException, KeyError, TypeError, zipfile.BadZipFile):
+        app.logger.exception("Error obteniendo recorrido teórico GTFS")
+        return jsonify({"error": "No se pudo consultar la geometría GTFS."}), 502
+
+
 @app.get("/api/posiciones-trayecto")
 def posiciones_trayecto():
     origen = request.args.get("origin", "").strip()
