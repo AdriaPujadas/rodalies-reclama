@@ -960,6 +960,208 @@ def historico_gps():
         return jsonify({"error": "No se pudo consultar el histórico GPS en Supabase."}), 502
 
 
+
+@app.get("/api/diagnostico-trip-updates-trayecto")
+def diagnostico_trip_updates_trayecto():
+    """Compara todos los trenes de un trayecto con TripUpdates; no inventa retrasos."""
+    origen = request.args.get("origin", "").strip()
+    destino = request.args.get("destination", "").strip()
+    fecha_texto = request.args.get("date", "").strip()
+    if not origen or not destino or not fecha_texto:
+        return jsonify({"error": "Indica origin, destination y date (AAAA-MM-DD)."}), 400
+    try:
+        fecha_consulta = date.fromisoformat(fecha_texto)
+    except ValueError:
+        return jsonify({"error": "La fecha debe tener formato AAAA-MM-DD."}), 400
+
+    try:
+        horarios = get_gtfs_route_schedules(origen, destino, fecha_consulta)
+    except Exception:
+        app.logger.exception("Error obteniendo horarios para diagnóstico TripUpdates")
+        return jsonify({"error": "No se pudieron consultar los horarios GTFS."}), 502
+
+    feeds = {
+        "Cercanías": "https://gtfsrt.renfe.com/trip_updates.json",
+        "Media/Larga distancia": "https://gtfsrt.renfe.com/trip_updates_LD.json"
+    }
+    feed_info, errores, entities_by_trip = {}, {}, {}
+    exact_ids_without_date = {}
+    exact_ids_other_date = {}
+
+    for feed_name, url in feeds.items():
+        try:
+            response = requests.get(url, timeout=20)
+            response.raise_for_status()
+            feed = response.json()
+            entities = feed.get("entity", []) or []
+            feed_info[feed_name] = {
+                "timestamp_feed": (feed.get("header") or {}).get("timestamp"),
+                "entidades": len(entities)
+            }
+            for entity in entities:
+                update = entity.get("tripUpdate") or {}
+                trip = update.get("trip") or {}
+                rt_trip_id = str(trip.get("tripId", "") or "").strip()
+                if not rt_trip_id:
+                    continue
+                vehicle = update.get("vehicle") or {}
+                update_ts = update.get("timestamp")
+                try:
+                    update_ts = int(update_ts) if update_ts is not None else None
+                except (TypeError, ValueError):
+                    update_ts = None
+
+                service_date, date_source = parse_rt_service_date(trip)
+                if service_date is None and update_ts is not None:
+                    service_date = datetime.fromtimestamp(
+                        update_ts, ZoneInfo("Europe/Madrid")
+                    ).date().isoformat()
+                    date_source = "tripUpdate.timestamp (Europe/Madrid)"
+
+                record = {
+                    "feed": feed_name,
+                    "entity_id": entity.get("id"),
+                    "trip_id": rt_trip_id,
+                    "service_date": service_date,
+                    "date_source": date_source,
+                    "update_timestamp": update_ts,
+                    "vehicle_id": (vehicle.get("id") or None),
+                    "trip_relationship": trip.get("scheduleRelationship") or "SCHEDULED",
+                    "general_delay_seconds": update.get("delay"),
+                    "stop_updates": update.get("stopTimeUpdate", []) or []
+                }
+                entities_by_trip.setdefault(rt_trip_id, []).append(record)
+
+        except (requests.RequestException, ValueError, TypeError, AttributeError) as exc:
+            errores[feed_name] = str(exc)
+
+    trains = []
+    counts = {
+        "horarios_programados": len(horarios),
+        "coincidencias_trip_id_y_fecha": 0,
+        "coincidencias_trip_id_sin_fecha_verificable": 0,
+        "coincidencias_trip_id_otra_fecha": 0,
+        "sin_actualizacion_exacta": 0,
+        "con_retraso_en_parada_destino": 0,
+        "actualizacion_sin_parada_destino": 0,
+        "parada_destino_sin_valor_retraso": 0,
+        "cancelados": 0
+    }
+
+    for schedule in horarios:
+        trip_id = str(schedule.get("trip_id", ""))
+        candidates = entities_by_trip.get(trip_id, [])
+        verified = [
+            item for item in candidates
+            if item.get("service_date") == fecha_texto
+        ]
+        unknown_date = [item for item in candidates if item.get("service_date") is None]
+        other_date = [
+            item for item in candidates
+            if item.get("service_date") not in (None, fecha_texto)
+        ]
+
+        if verified:
+            item = max(verified, key=lambda x: x.get("update_timestamp") or 0)
+            destination_id = str(schedule.get("destino_stop_id", ""))
+            destination_updates = [
+                stop for stop in item["stop_updates"]
+                if str(stop.get("stopId", "")) == destination_id
+            ]
+            destination_delay = None
+            if destination_updates:
+                stop = destination_updates[-1]
+                destination_delay = (stop.get("arrival") or {}).get("delay")
+                if destination_delay is None:
+                    destination_delay = (stop.get("departure") or {}).get("delay")
+
+            relation = str(item.get("trip_relationship") or "SCHEDULED").upper()
+            if relation == "CANCELED":
+                status = "cancelado_segun_feed"
+                counts["cancelados"] += 1
+            elif destination_delay is not None:
+                status = "retraso_disponible_en_destino"
+                counts["con_retraso_en_parada_destino"] += 1
+            elif destination_updates:
+                status = "parada_destino_presente_sin_retraso"
+                counts["parada_destino_sin_valor_retraso"] += 1
+            else:
+                status = "actualizacion_sin_parada_destino"
+                counts["actualizacion_sin_parada_destino"] += 1
+            counts["coincidencias_trip_id_y_fecha"] += 1
+            update_summary = {
+                "estado_dato": status,
+                "feed": item["feed"],
+                "entity_id": item["entity_id"],
+                "trip_id": item["trip_id"],
+                "fecha_servicio": item["service_date"],
+                "fecha_identificada_por": item["date_source"],
+                "timestamp_actualizacion": item["update_timestamp"],
+                "vehicle_id": item["vehicle_id"],
+                "estado_viaje": relation,
+                "retraso_general_segundos": item["general_delay_seconds"],
+                "retraso_llegada_destino_segundos": destination_delay,
+                "paradas_actualizadas": [
+                    {
+                        "stop_id": stop.get("stopId"),
+                        "arrival_delay_segundos": (stop.get("arrival") or {}).get("delay"),
+                        "departure_delay_segundos": (stop.get("departure") or {}).get("delay"),
+                        "schedule_relationship": stop.get("scheduleRelationship")
+                    }
+                    for stop in item["stop_updates"][:30]
+                ]
+            }
+        elif unknown_date:
+            counts["coincidencias_trip_id_sin_fecha_verificable"] += 1
+            update_summary = {
+                "estado_dato": "trip_id_exacto_pero_fecha_no_verificable",
+                "coincidencias": [
+                    {
+                        "feed": item["feed"],
+                        "entity_id": item["entity_id"],
+                        "timestamp_actualizacion": item["update_timestamp"],
+                        "vehicle_id": item["vehicle_id"],
+                        "numero_paradas_actualizadas": len(item["stop_updates"])
+                    } for item in unknown_date[:5]
+                ]
+            }
+        elif other_date:
+            counts["coincidencias_trip_id_otra_fecha"] += 1
+            update_summary = {
+                "estado_dato": "trip_id_exacto_pero_otra_fecha",
+                "fechas_en_feed": sorted(set(
+                    item.get("service_date") for item in other_date
+                    if item.get("service_date")
+                ))
+            }
+        else:
+            counts["sin_actualizacion_exacta"] += 1
+            update_summary = {"estado_dato": "sin_actualizacion_exacta"}
+
+        trains.append({
+            "trip_id": trip_id,
+            "linea": schedule.get("linea"),
+            "salida_teorica": schedule.get("salida_teorica"),
+            "llegada_teorica": schedule.get("llegada_teorica"),
+            "origen_stop_id": schedule.get("origen_stop_id"),
+            "destino_stop_id": schedule.get("destino_stop_id"),
+            "actualizacion": update_summary
+        })
+
+    return jsonify({
+        "origen": origen,
+        "destino": destino,
+        "fecha": fecha_texto,
+        "fuente_horarios": "GTFS estático oficial de Renfe",
+        "fuentes_tiempo_real": list(feeds.keys()),
+        "feeds": feed_info,
+        "resumen": counts,
+        "trenes": trains,
+        "errores_feeds": errores,
+        "nota": "Solo se considera coincidencia válida la combinación de trip_id exacto y fecha de servicio verificable. Un estado SCHEDULED no demuestra puntualidad. Los retrasos solo se muestran si el feed aporta un valor explícito."
+    })
+
+
 @app.get("/api/diagnostico-trip-updates")
 def diagnostico_trip_updates():
     """Diagnóstico de coincidencias GTFS-RT por trip_id y vehicle_id; no calcula retrasos."""
