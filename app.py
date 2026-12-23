@@ -2764,3 +2764,59 @@ def detector():
         app.logger.exception("Error procesando datos del detector")
         return jsonify({"error": "Los datos recibidos no son válidos"}), 502
 
+@app.post("/api/captura-automatica-trayecto")
+def captura_automatica_trayecto():
+    """Authenticated scheduled capture: raw Renfe feeds plus today's route snapshot."""
+    token = request.headers.get("X-Capture-Token", "")
+    configured_token = os.environ.get("CAPTURE_TOKEN", "")
+    if not configured_token:
+        return jsonify({"error": "CAPTURE_TOKEN no está configurado"}), 500
+    if not token or token != configured_token:
+        return jsonify({"error": "No autorizado"}), 401
+
+    origin = "Tarragona"
+    destination = "Barcelona-Sants"
+    service_date = datetime.now(ZoneInfo("Europe/Madrid")).date().isoformat()
+
+    # Reuse the two already-tested capture handlers so both existing raw-feed
+    # storage and the route-specific historical table continue to be populated.
+    with app.test_request_context(
+        "/api/capturar",
+        method="POST",
+        headers={"X-Capture-Token": token}
+    ):
+        raw_result = capturar()
+    raw_response = app.make_response(raw_result)
+    raw_payload = raw_response.get_json(silent=True) or {}
+    raw_status = raw_response.status_code
+
+    with app.test_request_context(
+        "/api/historico-oficial-trayecto",
+        method="POST",
+        json={
+            "origin": origin,
+            "destination": destination,
+            "date": service_date
+        }
+    ):
+        official_result = historico_oficial_trayecto()
+    official_response = app.make_response(official_result)
+    official_payload = official_response.get_json(silent=True) or {}
+    official_status = official_response.status_code
+
+    success = 200 <= raw_status < 300 and 200 <= official_status < 300
+    return jsonify({
+        "status": "ok" if success else "partial_error",
+        "service_date": service_date,
+        "route": {"origin": origin, "destination": destination},
+        "raw_feeds": {
+            "http_status": raw_status,
+            "result": raw_payload
+        },
+        "official_route_history": {
+            "http_status": official_status,
+            "result": official_payload
+        },
+        "note": "La ausencia de actualizaciones exactas no demuestra puntualidad."
+    }), 200 if success else 502
+
