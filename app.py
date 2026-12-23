@@ -985,6 +985,7 @@ def diagnostico_trip_updates_trayecto():
         "Media/Larga distancia": "https://gtfsrt.renfe.com/trip_updates_LD.json"
     }
     feed_info, errores, entities_by_trip = {}, {}, {}
+    feed_samples = []
     exact_ids_without_date = {}
     exact_ids_other_date = {}
 
@@ -1031,6 +1032,26 @@ def diagnostico_trip_updates_trayecto():
                     "stop_updates": update.get("stopTimeUpdate", []) or []
                 }
                 entities_by_trip.setdefault(rt_trip_id, []).append(record)
+                feed_samples.append({
+                    "feed": feed_name,
+                    "entity_id": entity.get("id"),
+                    "trip_id": rt_trip_id,
+                    "service_date": service_date,
+                    "date_source": date_source,
+                    "update_timestamp": update_ts,
+                    "vehicle_id": (vehicle.get("id") or None),
+                    "trip_relationship": record["trip_relationship"],
+                    "general_delay_seconds": record["general_delay_seconds"],
+                    "stop_updates": [
+                        {
+                            "stop_id": stop.get("stopId"),
+                            "arrival_delay_seconds": (stop.get("arrival") or {}).get("delay"),
+                            "departure_delay_seconds": (stop.get("departure") or {}).get("delay"),
+                            "relationship": stop.get("scheduleRelationship")
+                        }
+                        for stop in record["stop_updates"][:15]
+                    ]
+                })
 
         except (requests.RequestException, ValueError, TypeError, AttributeError) as exc:
             errores[feed_name] = str(exc)
@@ -1157,6 +1178,7 @@ def diagnostico_trip_updates_trayecto():
         "feeds": feed_info,
         "resumen": counts,
         "trenes": trains,
+        "muestras_feeds": feed_samples[:100],
         "errores_feeds": errores,
         "nota": "Solo se considera coincidencia válida la combinación de trip_id exacto y fecha de servicio verificable. Un estado SCHEDULED no demuestra puntualidad. Los retrasos solo se muestran si el feed aporta un valor explícito."
     })
