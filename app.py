@@ -5,6 +5,7 @@ import requests
 import zipfile
 import json
 import time
+import threading
 import hashlib
 from concurrent.futures import ThreadPoolExecutor
 import re
@@ -14,6 +15,8 @@ from flask import Flask, jsonify, request, send_from_directory
 
 app = Flask(__name__)
 _ultima_captura_monotonic = 0
+_captura_automatica_en_curso = False
+_captura_automatica_lock = threading.Lock()
 
 GTFS_URL = "https://ssl.renfe.com/ftransit/Fichero_CER_FOMENTO/fomento_transit.zip"
 
@@ -2764,9 +2767,54 @@ def detector():
         app.logger.exception("Error procesando datos del detector")
         return jsonify({"error": "Los datos recibidos no son válidos"}), 502
 
+def _ejecutar_captura_automatica(origin, destination, service_date, token):
+    """Run the two historical captures outside the HTTP request."""
+    global _captura_automatica_en_curso
+    try:
+        with app.test_request_context(
+            "/api/capturar",
+            method="POST",
+            headers={"X-Capture-Token": token}
+        ):
+            raw_result = capturar()
+        raw_response = app.make_response(raw_result)
+        raw_payload = raw_response.get_json(silent=True) or {}
+        raw_status = raw_response.status_code
+
+        with app.test_request_context(
+            "/api/historico-oficial-trayecto",
+            method="POST",
+            json={
+                "origin": origin,
+                "destination": destination,
+                "date": service_date
+            }
+        ):
+            official_result = historico_oficial_trayecto()
+        official_response = app.make_response(official_result)
+        official_payload = official_response.get_json(silent=True) or {}
+        official_status = official_response.status_code
+
+        if 200 <= raw_status < 300 and 200 <= official_status < 300:
+            app.logger.info(
+                "Captura automatica completada: fecha=%s feeds=%s historico=%s",
+                service_date, raw_status, official_status
+            )
+        else:
+            app.logger.error(
+                "Captura automatica parcial: fecha=%s feeds=%s historico=%s raw=%s oficial=%s",
+                service_date, raw_status, official_status, raw_payload, official_payload
+            )
+    except Exception:
+        app.logger.exception("Fallo en la captura automatica en segundo plano")
+    finally:
+        _captura_automatica_en_curso = False
+
+
 @app.post("/api/captura-automatica-trayecto")
 def captura_automatica_trayecto():
-    """Authenticated scheduled capture: raw Renfe feeds plus today's route snapshot."""
+    """Accept an authenticated capture quickly and process it in a worker thread."""
+    global _captura_automatica_en_curso
     token = request.headers.get("X-Capture-Token", "")
     configured_token = os.environ.get("CAPTURE_TOKEN", "")
     if not configured_token:
@@ -2778,45 +2826,29 @@ def captura_automatica_trayecto():
     destination = "Barcelona-Sants"
     service_date = datetime.now(ZoneInfo("Europe/Madrid")).date().isoformat()
 
-    # Reuse the two already-tested capture handlers so both existing raw-feed
-    # storage and the route-specific historical table continue to be populated.
-    with app.test_request_context(
-        "/api/capturar",
-        method="POST",
-        headers={"X-Capture-Token": token}
-    ):
-        raw_result = capturar()
-    raw_response = app.make_response(raw_result)
-    raw_payload = raw_response.get_json(silent=True) or {}
-    raw_status = raw_response.status_code
+    with _captura_automatica_lock:
+        if _captura_automatica_en_curso:
+            return jsonify({
+                "status": "already_running",
+                "message": "Ya hay una captura automatica en curso."
+            }), 202
+        _captura_automatica_en_curso = True
+        try:
+            worker = threading.Thread(
+                target=_ejecutar_captura_automatica,
+                args=(origin, destination, service_date, token),
+                daemon=True
+            )
+            worker.start()
+        except Exception:
+            _captura_automatica_en_curso = False
+            app.logger.exception("No se pudo iniciar la captura automatica")
+            return jsonify({"error": "No se pudo iniciar la captura"}), 500
 
-    with app.test_request_context(
-        "/api/historico-oficial-trayecto",
-        method="POST",
-        json={
-            "origin": origin,
-            "destination": destination,
-            "date": service_date
-        }
-    ):
-        official_result = historico_oficial_trayecto()
-    official_response = app.make_response(official_result)
-    official_payload = official_response.get_json(silent=True) or {}
-    official_status = official_response.status_code
-
-    success = 200 <= raw_status < 300 and 200 <= official_status < 300
     return jsonify({
-        "status": "ok" if success else "partial_error",
+        "status": "accepted",
+        "message": "Captura aceptada; el procesamiento continua en segundo plano.",
         "service_date": service_date,
         "route": {"origin": origin, "destination": destination},
-        "raw_feeds": {
-            "http_status": raw_status,
-            "result": raw_payload
-        },
-        "official_route_history": {
-            "http_status": official_status,
-            "result": official_payload
-        },
-        "note": "La ausencia de actualizaciones exactas no demuestra puntualidad."
-    }), 200 if success else 502
-
+        "note": "La aceptacion no confirma que las capturas ya se hayan guardado."
+    }), 202
