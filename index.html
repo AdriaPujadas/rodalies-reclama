@@ -147,7 +147,22 @@ window.saveAlertToTrip=async encoded=>{const id=decodeURIComponent(encoded),a=li
    if(!ps.length)$('gpsResults').innerHTML='<p class="empty">No hay una posición verificable disponible para esos trenes en este momento.</p>';
    else{
     $('gpsResults').innerHTML=ps.map(p=>'<article class="trip"><h3>'+esc(p.linea||'Servicio')+' · '+esc(p.origen)+' → '+esc(p.destino)+'</h3><p>Salida prevista: '+esc(p.salida_teorica)+' · Llegada prevista: '+esc(p.llegada_teorica)+'</p><p><strong>'+esc(gpsDelay(p.retraso_llegada_destino_segundos,p.estado_dato_retraso))+'</strong></p><p>Estado del dato: '+esc(p.estado_dato_retraso||'no determinado')+'</p><p>Paradas actualizadas: '+esc(gpsStopSummary(p))+'</p><p>Identificador del viaje (trip_id): '+esc(p.trip_id||'No disponible')+'</p><p>Última posición: '+esc(gpsTime(p.timestamp))+' · '+esc(gpsAge(p.edad_segundos))+'</p><p>Estado del viaje: '+esc(p.estado_viaje_tiempo_real||'Sin actualización verificable')+'</p><p>Coordenadas: '+Number(p.latitude).toFixed(5)+', '+Number(p.longitude).toFixed(5)+' · '+esc(p.fuente)+'</p><p>Vehículo: '+esc(p.vehicle_id||'No indicado')+' · Parada del feed: '+esc(p.stop_id||'No indicada')+'</p><p><a target="_blank" rel="noopener" href="https://www.openstreetmap.org/?mlat='+p.latitude+'&mlon='+p.longitude+'#map=15/'+p.latitude+'/'+p.longitude+'">Abrir en OpenStreetMap</a></p></article>').join('');
-    if(window.L){initGpsMap();const bounds=[];if(routeData&&Array.isArray(routeData.puntos)&&routeData.puntos.length>1){const linePoints=routeData.puntos.map(p=>[Number(p.lat),Number(p.lon)]).filter(p=>Number.isFinite(p[0])&&Number.isFinite(p[1]));if(linePoints.length>1){gpsRouteLayer.addLayer(L.polyline(linePoints,{color:'#23658a',weight:4,opacity:.78,lineCap:'round',lineJoin:'round'}).bindPopup('Trazado ferroviario teórico de Renfe. No representa la posición de un tren.'));linePoints.forEach(p=>bounds.push(p));$('gpsResults').insertAdjacentHTML('afterbegin','<p class="hint"><strong>Línea azul:</strong> trazado ferroviario programado según el GTFS oficial de Renfe ('+esc(routeData.shape_id||routeData.metodo||'recorrido')+'). No indica la posición ni confirma la circulación de ningún tren.</p>')}}else{$('gpsResults').insertAdjacentHTML('afterbegin','<p class="hint">No se ha podido cargar la geometría del trazado ferroviario para esta consulta.</p>')}ps.forEach(p=>{gpsLayer.addLayer(L.marker([p.latitude,p.longitude]).bindPopup(gpsTrainDetails(p)));bounds.push([p.latitude,p.longitude])});if(bounds.length)gpsMap.fitBounds(bounds,{padding:[25,25],maxZoom:13})}
+   }
+   if(window.L){
+    initGpsMap();
+    const bounds=[];
+    if(routeData&&Array.isArray(routeData.puntos)&&routeData.puntos.length>1){
+     const linePoints=routeData.puntos.map(p=>[Number(p.lat),Number(p.lon)]).filter(p=>Number.isFinite(p[0])&&Number.isFinite(p[1]));
+     if(linePoints.length>1){
+      gpsRouteLayer.addLayer(L.polyline(linePoints,{color:'#23658a',weight:4,opacity:.78,lineCap:'round',lineJoin:'round'}).bindPopup('Trazado ferroviario teórico de Renfe. No representa la posición de un tren.'));
+      linePoints.forEach(p=>bounds.push(p));
+      $('gpsResults').insertAdjacentHTML('afterbegin','<p class="hint"><strong>Línea azul:</strong> trazado ferroviario programado según el GTFS oficial de Renfe ('+esc(routeData.shape_id||routeData.metodo||'recorrido')+'). No indica la posición ni confirma la circulación de ningún tren.</p>');
+     }
+    }else{
+     $('gpsResults').insertAdjacentHTML('afterbegin','<p class="hint">No se ha podido cargar la geometría del trazado ferroviario para esta consulta.</p>');
+    }
+    ps.forEach(p=>{gpsLayer.addLayer(L.marker([p.latitude,p.longitude]).bindPopup(gpsTrainDetails(p)));bounds.push([p.latitude,p.longitude])});
+    if(bounds.length)gpsMap.fitBounds(bounds,{padding:[25,25],maxZoom:13});
    }
    startGpsHistory({origin:origin,destination:destination,date:dateValue});
    if(Object.keys(data.errores_feeds||{}).length)$('gpsStatus').textContent+=' Algún feed no ha respondido.';
