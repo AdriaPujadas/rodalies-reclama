@@ -1080,6 +1080,224 @@ def historico_gps():
 
 
 
+
+@app.route("/api/historico-oficial-trayecto", methods=["GET", "POST"])
+def historico_oficial_trayecto():
+    """Guarda capturas de cobertura y actualizaciones oficiales GTFS-RT del trayecto."""
+    supabase_url = os.environ.get("SUPABASE_URL", "").rstrip("/")
+    supabase_key = os.environ.get("SUPABASE_KEY", "")
+    if not supabase_url or not supabase_key:
+        return jsonify({"error": "Supabase no está configurado en el servidor."}), 503
+    table_url = f"{supabase_url}/rest/v1/gtfs_rt_trayecto_capturas"
+    headers = {"apikey": supabase_key, "Content-Type": "application/json"}
+
+    if request.method == "GET":
+        service_date = request.args.get("date", "").strip()
+        origin = request.args.get("origin", "").strip()
+        destination = request.args.get("destination", "").strip()
+        if not service_date or not origin or not destination:
+            return jsonify({"error": "Indica date, origin y destination."}), 400
+        try:
+            date.fromisoformat(service_date)
+            response = requests.get(
+                table_url,
+                params={
+                    "select": "captured_at,service_date,origin,destination,scheduled_trains,exact_updates,no_exact_updates,feeds,trains,alerts",
+                    "service_date": f"eq.{service_date}",
+                    "origin": f"eq.{origin}",
+                    "destination": f"eq.{destination}",
+                    "order": "captured_at.desc",
+                    "limit": "500"
+                },
+                headers=headers,
+                timeout=25
+            )
+            response.raise_for_status()
+            records = response.json()
+            return jsonify({"status": "ok", "total": len(records) if isinstance(records, list) else 0,
+                            "registros": records if isinstance(records, list) else []})
+        except ValueError:
+            return jsonify({"error": "Fecha de servicio no válida."}), 400
+        except requests.RequestException as exc:
+            upstream = getattr(exc, "response", None)
+            if upstream is not None:
+                app.logger.error("Supabase oficial GET rechazado: status=%s body=%s",
+                                 upstream.status_code, (upstream.text or "")[:1000])
+            app.logger.exception("Error leyendo histórico oficial GTFS-RT")
+            return jsonify({"error": "No se pudo consultar el histórico oficial."}), 502
+
+    data = request.get_json(silent=True) or {}
+    origin = str(data.get("origin", "")).strip()
+    destination = str(data.get("destination", "")).strip()
+    service_date = str(data.get("date", "")).strip()
+    if not origin or not destination or not service_date:
+        return jsonify({"error": "Indica origin, destination y date."}), 400
+    try:
+        date.fromisoformat(service_date)
+    except ValueError:
+        return jsonify({"error": "Fecha de servicio no válida."}), 400
+    try:
+        schedules = get_gtfs_route_schedules(origin, destination, date.fromisoformat(service_date))
+    except Exception:
+        app.logger.exception("No se pudieron consultar horarios para histórico oficial")
+        return jsonify({"error": "No se pudieron consultar los horarios GTFS."}), 502
+
+    feed_urls = {
+        "Cercanías": "https://gtfsrt.renfe.com/trip_updates.json",
+        "Media/Larga distancia": "https://gtfsrt.renfe.com/trip_updates_LD.json"
+    }
+    feed_info, errors, by_trip = {}, {}, {}
+    for feed_name, url in feed_urls.items():
+        try:
+            response = requests.get(url, timeout=20)
+            response.raise_for_status()
+            feed = response.json()
+            entities = feed.get("entity", []) or []
+            feed_info[feed_name] = {
+                "timestamp_feed": (feed.get("header") or {}).get("timestamp"),
+                "entidades": len(entities)
+            }
+            for entity in entities:
+                update = entity.get("tripUpdate") or {}
+                trip = update.get("trip") or {}
+                rt_trip_id = str(trip.get("tripId", "") or "").strip()
+                if not rt_trip_id:
+                    continue
+                update_ts = update.get("timestamp")
+                try:
+                    update_ts = int(update_ts) if update_ts is not None else None
+                except (TypeError, ValueError):
+                    update_ts = None
+                rt_date, date_source = parse_rt_service_date(trip)
+                if rt_date is None and update_ts is not None:
+                    rt_date = datetime.fromtimestamp(update_ts, ZoneInfo("Europe/Madrid")).date().isoformat()
+                    date_source = "tripUpdate.timestamp (Europe/Madrid)"
+                by_trip.setdefault(rt_trip_id, []).append({
+                    "feed": feed_name,
+                    "entity_id": entity.get("id"),
+                    "service_date": rt_date,
+                    "date_source": date_source,
+                    "update_timestamp": update_ts,
+                    "vehicle_id": ((update.get("vehicle") or {}).get("id")),
+                    "relationship": trip.get("scheduleRelationship") or "SCHEDULED",
+                    "general_delay_seconds": update.get("delay"),
+                    "stop_updates": [
+                        {
+                            "stop_id": stop.get("stopId"),
+                            "arrival_delay_seconds": (stop.get("arrival") or {}).get("delay"),
+                            "departure_delay_seconds": (stop.get("departure") or {}).get("delay"),
+                            "relationship": stop.get("scheduleRelationship")
+                        }
+                        for stop in (update.get("stopTimeUpdate") or [])[:50]
+                    ]
+                })
+        except (requests.RequestException, ValueError, TypeError, AttributeError) as exc:
+            errors[feed_name] = str(exc)
+
+    train_records = []
+    exact_updates = 0
+    no_exact_updates = 0
+    for schedule in schedules:
+        trip_id = str(schedule.get("trip_id", "")).strip()
+        candidates = by_trip.get(trip_id, [])
+        verified = [item for item in candidates if item.get("service_date") == service_date]
+        unknown_date = [item for item in candidates if item.get("service_date") is None]
+        other_date = [item for item in candidates if item.get("service_date") not in (None, service_date)]
+        if verified:
+            item = max(verified, key=lambda x: x.get("update_timestamp") or 0)
+            status = "actualizacion_oficial_fecha_verificada"
+            exact_updates += 1
+            update_data = item
+        elif unknown_date:
+            status = "trip_id_exacto_fecha_no_verificable"
+            no_exact_updates += 1
+            update_data = unknown_date[0]
+        elif other_date:
+            status = "trip_id_exacto_otra_fecha"
+            no_exact_updates += 1
+            update_data = other_date[0]
+        else:
+            status = "sin_actualizacion_exacta"
+            no_exact_updates += 1
+            update_data = None
+        train_records.append({
+            "trip_id": trip_id,
+            "line": schedule.get("linea"),
+            "scheduled_departure": schedule.get("salida_teorica"),
+            "scheduled_arrival": schedule.get("llegada_teorica"),
+            "origin_stop_id": schedule.get("origen_stop_id"),
+            "destination_stop_id": schedule.get("destino_stop_id"),
+            "status": status,
+            "update": update_data
+        })
+
+    alerts_data = {"timestamp_feed": None, "entidades": 0, "avisos": []}
+    try:
+        alert_response = requests.get("https://gtfsrt.renfe.com/alerts.json", timeout=20)
+        alert_response.raise_for_status()
+        alert_feed = alert_response.json()
+        alert_entities = alert_feed.get("entity", []) or []
+        alerts_data["timestamp_feed"] = (alert_feed.get("header") or {}).get("timestamp")
+        alerts_data["entidades"] = len(alert_entities)
+        for entity in alert_entities[:200]:
+            alert = entity.get("alert") or {}
+            def translated_text(value):
+                translations = (value or {}).get("translation") or []
+                return next((str(t.get("text")) for t in translations if t.get("text")), None)
+            alerts_data["avisos"].append({
+                "entity_id": entity.get("id"),
+                "header": translated_text(alert.get("headerText")),
+                "description": translated_text(alert.get("descriptionText")),
+                "cause": alert.get("cause"),
+                "effect": alert.get("effect"),
+                "active_period": alert.get("activePeriod") or [],
+                "informed_entities": alert.get("informedEntity") or []
+            })
+    except (requests.RequestException, ValueError, TypeError, AttributeError) as exc:
+        errors["Avisos"] = str(exc)
+
+    captured_at = datetime.now(timezone.utc).isoformat()
+    row = {
+        "captured_at": captured_at,
+        "service_date": service_date,
+        "origin": origin,
+        "destination": destination,
+        "scheduled_trains": len(schedules),
+        "exact_updates": exact_updates,
+        "no_exact_updates": no_exact_updates,
+        "feeds": {"trip_updates": feed_info, "errors": errors},
+        "trains": train_records,
+        "alerts": alerts_data
+    }
+    try:
+        saved = requests.post(
+            table_url,
+            headers={**headers, "Prefer": "return=representation"},
+            json=row,
+            timeout=25
+        )
+        saved.raise_for_status()
+        records = saved.json() if saved.content else []
+        return jsonify({
+            "status": "ok",
+            "captured_at": captured_at,
+            "scheduled_trains": len(schedules),
+            "exact_updates": exact_updates,
+            "no_exact_updates": no_exact_updates,
+            "alerts": alerts_data["entidades"],
+            "guardados": len(records) if isinstance(records, list) else 1,
+            "feed_errors": errors,
+            "note": "La ausencia de una actualización exacta no demuestra puntualidad ni cancelación."
+        }), 201
+    except requests.RequestException as exc:
+        upstream = getattr(exc, "response", None)
+        if upstream is not None:
+            app.logger.error("Supabase oficial POST rechazado: status=%s body=%s",
+                             upstream.status_code, (upstream.text or "")[:1000])
+        app.logger.exception("Error guardando histórico oficial GTFS-RT")
+        return jsonify({"error": "No se pudo guardar el histórico oficial."}), 502
+
+
 @app.get("/api/diagnostico-trip-updates-trayecto")
 def diagnostico_trip_updates_trayecto():
     """Compara todos los trenes de un trayecto con TripUpdates; no inventa retrasos."""
